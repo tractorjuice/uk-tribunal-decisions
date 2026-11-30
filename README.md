@@ -125,6 +125,10 @@ them.
 - `data/tribunal_decisions.json` is the raw scrape, before repair. It still
   contains typo'd years and missing region codes. The corrected data is in
   `tribunal_decisions_full.json` and everything built from it.
+- `applicant` and `respondent` are read from the header at the top of each
+  decision. Where the PDF's text puts the labels and the names in separate
+  columns there is no telling which name is which, so they are left blank
+  rather than guessed.
 - `legal_acts_cited` only includes Acts whose year matches a real Act. OCR of
   scanned decisions corrupts years often enough that unrecognised ones are
   dropped rather than published — see `LEGAL_ACTS` in
