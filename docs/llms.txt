@@ -20,22 +20,22 @@ This site is not affiliated with or endorsed by GOV.UK, HMCTS, or the Welsh Gove
 ## Coverage
 
 <!-- BEGIN:generated-stats -->
-- **Total decisions:** 20,164
-- **Date range:** 2001-05-28 to 2026-11-19
-- **Last updated:** 2026-11-25
+- **Total decisions:** 20,213
+- **Date range:** 2001-05-28 to 2026-11-24
+- **Last updated:** 2026-11-30
 
 ### Categories
 
-- Leasehold Disputes Management: 7,353
-- Rents: 6,905
-- Housing Act 2004 And Housing And Planning Act 2016: 2,886
-- Leasehold Enfranchisement And Extension: 1,018
+- Leasehold Disputes Management: 7,377
+- Rents: 6,922
+- Housing Act 2004 And Housing And Planning Act 2016: 2,892
+- Leasehold Enfranchisement And Extension: 1,019
 - Park Homes: 756
 - Wales - Leasehold Valuation: 397
 - Wales - Rent Assessment: 276
 - Wales - Residential Property: 205
 - Right To Buy: 99
-- Tenant Fees Act: 96
+- Tenant Fees Act: 97
 - Electronic Communications Code: 66
 - Building Safety Act: 58
 - Tenant Associations: 41
@@ -43,12 +43,12 @@ This site is not affiliated with or endorsed by GOV.UK, HMCTS, or the Welsh Gove
 
 ### Tribunal regions
 
-- LON (London): 8,714
+- LON (London): 8,751
 - CHI (Chichester (South East)): 2,856
 - MAN (Manchester (North West)): 2,484
-- BIR (Birmingham (Midlands)): 2,120
+- BIR (Birmingham (Midlands)): 2,124
 - CAM (Cambridge (East)): 1,952
-- HAV (Havant (Southern)): 1,059
+- HAV (Havant (Southern)): 1,067
 - WAL (Wales): 878
 - Unknown (Unknown): 41
 - NS (NS): 29
