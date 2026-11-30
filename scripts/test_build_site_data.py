@@ -17,6 +17,7 @@ every shard.
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -167,6 +168,70 @@ class TestHubPages(unittest.TestCase):
         listed = build_site_data.most_recent([wales, earlier, newer_date, later])
 
         self.assertEqual([d["url"] for d in listed], ["newer-date", "later", "earlier", "wales"])
+
+
+class TestEqualCountsAreListedAlphabetically(unittest.TestCase):
+    """Lists ranked by count broke ties by the decisions' array order, which
+    since search ids became stable is the order decisions were first seen.
+    Rebuilding decisions.json from scratch reordered every tie on the site."""
+
+    # Listed reverse-alphabetically, so array order and alphabetical disagree.
+    DECISIONS = [
+        {"url": "1", "category_label": "Zeta", "sub_category_label": "Rent",
+         "region_code": "MAN", "decision_date": "2026-01-01"},
+        {"url": "2", "category_label": "Zeta", "sub_category_label": "Lease",
+         "region_code": "MAN", "decision_date": "2026-01-01"},
+        {"url": "3", "category_label": "Alpha", "sub_category_label": "Fees",
+         "region_code": "CHI", "decision_date": "2026-01-01"},
+        {"url": "4", "category_label": "Alpha", "sub_category_label": "Damp",
+         "region_code": "CHI", "decision_date": "2026-01-01"},
+    ]
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.work = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def build_hubs(self):
+        sys.path.insert(0, str(SCRIPTS))
+        import build_site_data
+        browse = self.work / "browse"
+        original = build_site_data.BROWSE_DIR
+        build_site_data.BROWSE_DIR = browse
+        try:
+            build_site_data.build_hub_pages([dict(d) for d in self.DECISIONS], {})
+        finally:
+            build_site_data.BROWSE_DIR = original
+        return browse
+
+    @staticmethod
+    def list_items(html):
+        return [re.sub(r"<[^>]+>", "", item) for item in re.findall(r"<li>(.*?)</li>", html)]
+
+    def test_stats_rank_ties_alphabetically(self):
+        build_site(self.work, self.DECISIONS)
+        stats = json.loads((self.work / "decisions.json").read_text())["stats"]
+
+        self.assertEqual(list(stats["categories"]), ["Alpha", "Zeta"])
+        self.assertEqual(list(stats["sub_categories"]), ["Damp", "Fees", "Lease", "Rent"])
+        self.assertEqual(list(stats["regions"]), ["CHI", "MAN"])
+
+    def test_hub_page_breakdown_lists_ties_alphabetically(self):
+        page = (self.build_hubs() / "category" / "zeta.html").read_text()
+
+        self.assertEqual(self.list_items(page),
+                         ["Lease — 1 decision", "Rent — 1 decision"])
+
+    def test_browse_index_lists_ties_alphabetically(self):
+        page = (self.build_hubs() / "index.html").read_text()
+
+        self.assertEqual(self.list_items(page), [
+            "Alpha — 2", "Zeta — 2",
+            "Chichester (South East) — 2", "Manchester (North West) — 2",
+            "2026 — 4",
+        ])
 
 
 class TestSearchIndexIsReproducible(unittest.TestCase):

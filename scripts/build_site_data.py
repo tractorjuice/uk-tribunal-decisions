@@ -370,6 +370,16 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 RECENT_ON_HUB = 50
 
 
+def by_count(counts):
+    """(key, count) pairs, largest count first and ties in alphabetical order.
+
+    Without the tie-break, equal counts came out in the decisions' array
+    order, which is the order decisions were first seen, not anything a
+    reader would recognise.
+    """
+    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+
+
 def most_recent(items):
     """The decisions a hub page lists, newest first.
 
@@ -459,7 +469,7 @@ def build_hub_pages(decisions, stats):
 
             breakdown = "\n".join(
                 f"      <li>{esc(sub)} — {count:,} decision{'s' if count != 1 else ''}</li>"
-                for sub, count in sub_counts.most_common(15)
+                for sub, count in by_count(sub_counts)[:15]
             )
 
             body = (
@@ -482,8 +492,8 @@ def build_hub_pages(decisions, stats):
     def link_list(kind, mapping, name_of):
         return "\n".join(
             f"      <li><a href=\"{kind}/{slugify(k)}.html\">{esc(name_of(k))}</a> — "
-            f"{len(v):,}</li>"
-            for k, v in sorted(mapping.items(), key=lambda kv: -len(kv[1]))
+            f"{count:,}</li>"
+            for k, count in by_count({k: len(v) for k, v in mapping.items()})
         )
 
     body = (
@@ -757,9 +767,9 @@ def main():
     dates = sorted(d["decision_date"] for d in decisions if d.get("decision_date"))
     stats = {
         "total": len(decisions),
-        "categories": dict(sorted(categories.items(), key=lambda x: -x[1])),
-        "sub_categories": dict(sorted(sub_categories.items(), key=lambda x: -x[1])),
-        "regions": dict(sorted(regions.items(), key=lambda x: -x[1])),
+        "categories": dict(by_count(categories)),
+        "sub_categories": dict(by_count(sub_categories)),
+        "regions": dict(by_count(regions)),
         "years": dict(sorted(years.items())),
         "category_hierarchy": {c: sorted(s) for c, s in sorted(cat_to_sub.items())},
         "date_range": {
@@ -767,7 +777,7 @@ def main():
             "latest": dates[-1] if dates else "",
         },
         "field_coverage": {f: coverage[f] for f in coverage_fields},
-        "legal_acts": dict(sorted(legal_acts.items(), key=lambda x: -x[1])[:20]),
+        "legal_acts": dict(by_count(legal_acts)[:20]),
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
     }
 
