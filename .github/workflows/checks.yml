@@ -17,7 +17,11 @@ jobs:
           cache: pip
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        # Tesseract is only for the Wales scraper's OCR tests, which skip
+        # without it. The weekly refresh does not install it.
+        run: |
+          pip install -r requirements.txt
+          sudo apt-get install -y --no-install-recommends tesseract-ocr
 
       - name: Compile all scripts
         run: python3 -m compileall -q scripts/
@@ -33,6 +37,11 @@ jobs:
         # bytes for the same decisions. It once wrote shard terms in an order
         # that changed on every run.
         run: python3 scripts/test_build_site_data.py
+
+      - name: Wales scraper unit tests
+        # Scanned PDFs were downloaded again every week and never read, and
+        # the manifest gained a duplicate entry for each one per refresh.
+        run: python3 scripts/test_scrape_wales_decisions.py
 
       - name: Validate published data
         run: python3 scripts/verify_data.py

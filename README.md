@@ -20,7 +20,7 @@ data/
   tribunal_decisions_full.json     England, enriched with full text (not in Git, see Data notes)
   wales_tribunal_decisions.json    Wales, with text extracted from PDFs
   pdf_manifest.json                Which England PDFs were downloaded
-  wales_pdf_manifest.json          Which Wales PDFs were downloaded
+  wales_pdf_manifest.json          Each Wales PDF and the text read from it
 docs/                              The published site (GitHub Pages serves /docs)
   index.html  css/  js/
   data/decisions.json              Record index the page loads at startup
@@ -36,6 +36,7 @@ scripts/
   verify_data.py                   Validates the published data
   test_extraction.py               Unit tests for the extraction regexes
   test_build_site_data.py          Unit tests for the site builder
+  test_scrape_wales_decisions.py   Unit tests for the Wales scraper's PDF phase
 ```
 
 ## Running the pipeline
@@ -69,6 +70,12 @@ Wales:
 python3 scripts/scrape_wales_decisions.py                 # ~30-45 min
 python3 scripts/scrape_wales_decisions.py --sample 5      # safe smoke test
 ```
+
+Some older Wales decisions are scanned PDFs with no text layer. Install
+[Tesseract](https://tesseract-ocr.github.io/) (`brew install tesseract`, or
+`apt-get install tesseract-ocr`) and the scraper reads them with OCR. The text
+is kept in `wales_pdf_manifest.json`, so each scan is read once and later runs
+reuse it, including the weekly refresh, which has no Tesseract.
 
 `--sample` is safe: the scraper merges into the existing dataset rather than
 replacing it, and refuses to write fewer decisions than are already on disk

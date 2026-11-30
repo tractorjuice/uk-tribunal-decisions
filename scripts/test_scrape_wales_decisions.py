@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Unit tests for the Wales scraper's PDF phase.
+
+Run with `python3 scripts/test_scrape_wales_decisions.py`. Needs pdfplumber;
+the OCR tests also need the `tesseract` binary and are skipped without it.
+
+Some Wales decisions survive only as scanned PDFs with no text layer. The
+manifest recorded such a scan as `ocr_required` but kept no text for it, and a
+cached entry was used only when it had text, so every weekly refresh
+downloaded the same 49 scans again, found nothing again, and appended a fresh
+entry for each. After fourteen refreshes the committed manifest held fourteen
+copies of every scan, and none of those decisions could be found by search.
+"""
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import scrape_wales_decisions as wales  # noqa: E402
+
+from PIL import Image, ImageDraw, ImageFont  # noqa: E402  (pdfplumber depends on Pillow)
+
+SCAN_URL = (wales.BASE_URL
+            + "/sites/residentialproperty/files/2012-06/lvt-decision-scan.pdf")
+TEXT_URL = (wales.BASE_URL
+            + "/sites/residentialproperty/files/2024-06/lvt-decision-text.pdf")
+
+SCAN_LINES = [
+    "LEASEHOLD VALUATION TRIBUNAL",
+    "Service charges payable by the leaseholder",
+    "The application is dismissed",
+]
+
+TESSERACT = shutil.which("tesseract")
+needs_tesseract = unittest.skipUnless(TESSERACT, "tesseract is not installed")
+
+
+def make_scan_pdf(path, lines=SCAN_LINES):
+    """An image-only PDF, like a scanned decision: no text layer at all."""
+    page = Image.new("L", (2480, 3508), 255)  # A4 at 300 dpi
+    draw = ImageDraw.Draw(page)
+    font = ImageFont.load_default(size=72)
+    for i, line in enumerate(lines):
+        draw.text((200, 300 + i * 160), line, fill=0, font=font)
+    page.save(path, "PDF", resolution=300)
+
+
+def make_text_pdf(path, lines):
+    """A PDF with a real text layer, written by hand so no PDF library is needed."""
+    body = " T* ".join(f"({line}) Tj" for line in lines)
+    stream = f"BT /F1 10 Tf 14 TL 72 720 Td {body} ET"
+    objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        "/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        f"<< /Length {len(stream)} >>\nstream\n{stream}\nendstream",
+    ]
+    out = b"%PDF-1.4\n"
+    offsets = []
+    for number, obj in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n{obj}\nendobj\n".encode()
+    xref = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode()
+    for offset in offsets:
+        out += f"{offset:010d} 00000 n \n".encode()
+    out += (f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref}\n%%EOF\n").encode()
+    Path(path).write_bytes(out)
+
+
+class Response:
+    def __init__(self, content):
+        self.status_code = 200
+        self.content = content
+
+    def raise_for_status(self):
+        pass
+
+    def iter_content(self, chunk_size):
+        for i in range(0, len(self.content), chunk_size):
+            yield self.content[i:i + chunk_size]
+
+
+class ServingSession:
+    """Stands in for the Wales site: serves one file and counts the requests."""
+
+    def __init__(self, pdf_path):
+        self.content = Path(pdf_path).read_bytes()
+        self.requests = []
+
+    def get(self, url, **kwargs):
+        self.requests.append(url)
+        return Response(self.content)
+
+
+class RefusingSession:
+    """Fails the test on any request: the answer should come from the manifest."""
+
+    def get(self, url, **kwargs):
+        raise AssertionError(f"downloaded {url} again")
+
+
+def scan_record():
+    return {"url": wales.BASE_URL + "/lvt-scan", "case_reference": "LVT/0001/06/12",
+            "pdf_url": SCAN_URL, "legal_acts_cited": []}
+
+
+def scan_entry(**extra):
+    """The manifest entry a refresh wrote for a scan before OCR existed."""
+    return {"url": SCAN_URL, "filename": "2012-06_lvt-decision-scan.pdf",
+            "case_reference": "LVT/0001/06/12", "page_count": 1, "char_count": 0,
+            "ocr_required": True, "downloaded_at": "2026-11-23T04:29:00+00:00",
+            **extra}
+
+
+class PdfPhase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+        self.manifest_path = self.work / "manifest.json"
+        self.output_path = self.work / "decisions.json"
+
+    def write_manifest(self, entries):
+        self.manifest_path.write_text(json.dumps({"pdfs": entries, "metadata": {}}))
+
+    def manifest_entries(self):
+        return json.loads(self.manifest_path.read_text())["pdfs"]
+
+    def run_phase(self, records, session):
+        wales.process_pdfs(records, session, str(self.work / "pdfs"),
+                           str(self.manifest_path), str(self.output_path), delay=0)
+
+
+class TestScansAreNotDownloadedAgain(PdfPhase):
+    def test_a_known_scan_is_skipped_when_ocr_is_unavailable(self):
+        self.write_manifest([scan_entry()])
+        record = scan_record()
+
+        with mock.patch.object(wales, "find_tesseract", return_value=None):
+            self.run_phase([record], RefusingSession())
+
+        self.assertNotIn("full_text", record)
+
+    def test_a_scan_ocr_found_nothing_in_is_skipped(self):
+        self.write_manifest([scan_entry(ocr_attempted=True)])
+        record = scan_record()
+
+        with mock.patch.object(wales, "find_tesseract", return_value="/usr/bin/tesseract"):
+            self.run_phase([record], RefusingSession())
+
+        self.assertNotIn("full_text", record)
+
+
+class TestManifestHasOneEntryPerPdf(PdfPhase):
+    def test_duplicate_entries_collapse_to_one_keeping_the_one_with_text(self):
+        with_text = {"url": TEXT_URL, "filename": "2024-06_lvt-decision-text.pdf",
+                     "page_count": 1, "char_count": 4, "ocr_required": False,
+                     "text": "kept"}
+        self.write_manifest([scan_entry()] * 3 + [with_text, {**with_text, "text": ""}])
+
+        with mock.patch.object(wales, "find_tesseract", return_value=None):
+            self.run_phase([scan_record()], RefusingSession())
+
+        entries = self.manifest_entries()
+        self.assertEqual([e["url"] for e in entries], [SCAN_URL, TEXT_URL])
+        self.assertEqual(entries[1]["text"], "kept")
+
+
+class TestManifestNamesNoLocalPaths(PdfPhase):
+    """The manifest is committed and public. It used to record where each PDF
+    was saved, which put the home directory of whoever ran the scraper into
+    the repository; nothing read the field."""
+
+    def test_paths_on_the_machine_that_ran_the_scraper_are_not_written(self):
+        pdf = self.work / "text.pdf"
+        make_text_pdf(pdf, ["The tribunal determines the service charges are payable "
+                            "by the leaseholder for each of the years in dispute."])
+        self.write_manifest([scan_entry(local_path=str(self.work / "pdfs" / "old.pdf"))])
+        record = {**scan_record(), "pdf_url": TEXT_URL}
+
+        with mock.patch.object(wales, "find_tesseract", return_value=None):
+            self.run_phase([record], ServingSession(pdf))
+
+        self.assertIn("service charges", record["full_text"])
+        self.assertNotIn(str(self.work), self.manifest_path.read_text())
+
+
+class TestTextLayerPdfs(PdfPhase):
+    def test_a_pdf_with_a_text_layer_is_read_without_ocr(self):
+        lines = ["The tribunal determines that the service charges are reasonable",
+                 "and payable by the leaseholder for the year in question."]
+        pdf = self.work / "text.pdf"
+        make_text_pdf(pdf, lines)
+        record = {**scan_record(), "pdf_url": TEXT_URL}
+
+        with mock.patch.object(wales, "find_tesseract", return_value="/usr/bin/tesseract"), \
+             mock.patch.object(wales, "ocr_pdf",
+                               side_effect=AssertionError("OCR ran on a text PDF")):
+            self.run_phase([record], ServingSession(pdf))
+
+        self.assertIn("service charges are reasonable", record["full_text"])
+        self.assertEqual(record["text_source"], "pdf")
+
+
+@needs_tesseract
+class TestScansAreReadWithOcr(PdfPhase):
+    def test_a_scanned_pdf_is_read_with_ocr(self):
+        pdf = self.work / "scan.pdf"
+        make_scan_pdf(pdf)
+        record = scan_record()
+
+        self.run_phase([record], ServingSession(pdf))
+
+        text = record["full_text"].lower()
+        self.assertIn("leasehold valuation tribunal", text)
+        self.assertIn("dismissed", text)
+        self.assertEqual(record["text_source"], "ocr")
+
+    def test_a_scan_recorded_before_ocr_is_read_once_and_then_reused(self):
+        pdf = self.work / "scan.pdf"
+        make_scan_pdf(pdf)
+        self.write_manifest([scan_entry(), scan_entry()])
+        first = scan_record()
+
+        session = ServingSession(pdf)
+        self.run_phase([first], session)
+
+        self.assertEqual(session.requests, [SCAN_URL])
+        self.assertIn("dismissed", first["full_text"].lower())
+        entries = self.manifest_entries()
+        self.assertEqual(len(entries), 1)
+        self.assertIn("dismissed", entries[0]["text"].lower())
+
+        # The next refresh starts from the committed manifest, with no PDF cache.
+        shutil.rmtree(self.work / "pdfs")
+        second = scan_record()
+        self.run_phase([second], RefusingSession())
+
+        self.assertEqual(second["full_text"], first["full_text"])
+        self.assertEqual(second["text_source"], "ocr")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

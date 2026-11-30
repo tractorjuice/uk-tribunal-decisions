@@ -40,6 +40,7 @@ python3 scripts/build_site_data.py [--input FILE] [--skip-pages] [--skip-search-
 # Checks (all run in CI)
 python3 scripts/test_extraction.py
 python3 scripts/test_build_site_data.py
+python3 scripts/test_scrape_wales_decisions.py   # OCR tests need tesseract
 python3 scripts/verify_data.py [--strict]
 ```
 
@@ -73,6 +74,12 @@ python3 scripts/verify_data.py [--strict]
 
 5. **Wales scraper** (`scrape_wales_decisions.py`) — list pages × fiscal years,
    then detail pages, then PDFs. Merges into the existing dataset on `url`.
+   Some older Wales decisions are scanned PDFs with no text layer. Where the
+   `tesseract` binary is installed the scraper reads them with OCR; the weekly
+   refresh does not install it. The committed `wales_pdf_manifest.json` keeps
+   each PDF's text, one entry per URL, so a scan is read once, on a machine
+   that has Tesseract, and every later refresh reuses that text. A scan already
+   in the manifest is not downloaded again unless OCR can run on it.
 
 6. **Site builder** (`build_site_data.py`) — writes `docs/data/decisions.json`,
    the sharded search index, hub pages, the sitemap, and the generated blocks in
@@ -117,10 +124,11 @@ All data files are `{ "metadata": {...}, "decisions": [...] }`.
 The enriched file adds `full_text`, `attachments`, `pdf_urls`, `applicant`,
 `respondent`, `application_type`, `content_id`; extraction adds
 `tribunal_members`, `presiding_judge`, `decision_outcome`, `financial_amounts`
-(floats), `hearing_date` (ISO 8601), `legal_acts_cited`, and `text_source:
-"pdf"` where applicable. Wales records add `data_source: "wales"`, `pdf_url`,
-and `decision_date_approximate: true` — the Wales tribunal publishes only a
-month and year, so the day in those dates is a placeholder.
+(floats), `hearing_date` (ISO 8601), `legal_acts_cited`, and `text_source`
+(`"pdf"`, or `"ocr"` for Wales scans) where the text came from a PDF. Wales
+records add `data_source: "wales"`, `pdf_url`, and
+`decision_date_approximate: true` — the Wales tribunal publishes only a month
+and year, so the day in those dates is a placeholder.
 
 `docs/data/decisions.json` carries only `FRONTEND_FIELDS` plus a top-level
 `stats` object. Full text is not in it; it is in the search shards.

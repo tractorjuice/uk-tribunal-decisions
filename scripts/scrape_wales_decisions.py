@@ -6,12 +6,13 @@ residentialpropertytribunal.gov.wales.
 Three-phase pipeline:
   1. List page scraping — iterate tribunal types × fiscal years to find decision URLs
   2. Detail page scraping — extract metadata (Act, Case type, Property, PDF link)
-  3. PDF download + text extraction — download PDFs, extract text with pdfplumber
+  3. PDF download + text extraction — download PDFs, extract text with pdfplumber,
+     and read scanned PDFs with Tesseract OCR when the binary is installed
 
 Resumable: loads existing output on start, skips decisions already enriched with
 full_text. Saves progress every 25 decisions via atomic write.
 
-Dependencies: requests, pdfplumber
+Dependencies: requests, pdfplumber; optionally the tesseract binary, for scans
 
 Usage:
     python3 scrape_wales_decisions.py [--output FILE] [--skip-pdfs] [--sample N] [--delay FLOAT]
@@ -21,7 +22,10 @@ import argparse
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 
@@ -68,6 +72,7 @@ SAVE_EVERY = 25
 # Set when phase 3 could not run; main() exits non-zero so CI notices.
 pdf_phase_skipped = False
 OCR_THRESHOLD = 100
+OCR_DPI = 300
 LIST_PAGE_DELAY = 1.0  # seconds between list page requests
 DETAIL_DELAY = 0.5  # seconds between detail/PDF requests
 
@@ -428,6 +433,36 @@ def extract_text_from_pdf(pdf_path):
         return "", 0
 
 
+def find_tesseract():
+    """Path to the tesseract binary, or None when it is not installed."""
+    return shutil.which("tesseract")
+
+
+def ocr_pdf(pdf_path, tesseract):
+    """Read a scanned PDF with Tesseract.
+
+    Returns the text, "" when Tesseract ran and found none, or None when it
+    could not run. Only "" is a verdict on the scan worth recording; None may
+    be a passing failure and should be retried.
+    """
+    parts = []
+    try:
+        with pdfplumber.open(pdf_path) as pdf, tempfile.TemporaryDirectory() as tmp:
+            for number, page in enumerate(pdf.pages, 1):
+                image_path = os.path.join(tmp, f"page-{number}.png")
+                page.to_image(resolution=OCR_DPI).save(image_path)
+                result = subprocess.run([tesseract, image_path, "stdout"],
+                                        capture_output=True, text=True, timeout=300)
+                if result.returncode != 0:
+                    raise RuntimeError(result.stderr.strip() or f"exit {result.returncode}")
+                if result.stdout.strip():
+                    parts.append(result.stdout.strip())
+    except Exception as e:
+        print(f"    OCR error on {os.path.basename(pdf_path)}: {e}")
+        return None
+    return "\n\n".join(parts)
+
+
 def pdf_filename_from_url(url):
     """Generate a safe local filename from a PDF URL."""
     # URLs: /sites/residentialproperty/files/YYYY-MM/filename.pdf
@@ -498,20 +533,20 @@ def process_pdfs(records, session, pdf_dir, manifest_path, output_path, delay,
         pdf_phase_skipped = True
         return
 
-    # Load existing manifest
     manifest = {"pdfs": [], "metadata": {}}
-    manifest_index = {}
     if os.path.exists(manifest_path):
         with open(manifest_path, "r", encoding="utf-8") as f:
             manifest = json.load(f)
-        for entry in manifest.get("pdfs", []):
-            if entry.get("url"):
-                manifest_index[entry["url"]] = entry
+    manifest_index = index_manifest(manifest.get("pdfs", []))
 
+    tesseract = find_tesseract()
     targets = [r for r in records if r.get("pdf_url") and not r.get("full_text")]
     print(f"\nPhase 3: Downloading PDFs for {len(targets)} decisions...")
+    if tesseract is None:
+        print("  Tesseract is not installed: scanned PDFs will be recorded but not read.")
 
-    stats = {"downloaded": 0, "extracted": 0, "errors": 0, "skipped": 0, "ocr_required": 0}
+    stats = {"downloaded": 0, "extracted": 0, "errors": 0, "skipped": 0,
+             "ocr_required": 0, "ocr_read": 0, "scans_unread": 0}
     processed = 0
 
     for i, record in enumerate(targets):
@@ -520,25 +555,21 @@ def process_pdfs(records, session, pdf_dir, manifest_path, output_path, delay,
         filename = pdf_filename_from_url(pdf_url)
         dest = os.path.join(pdf_dir, filename)
 
-        # Check manifest for already-downloaded PDFs
-        if pdf_url in manifest_index:
-            entry = manifest_index[pdf_url]
-            if entry.get("text"):
-                record["full_text"] = entry["text"]
-                record["text_source"] = "pdf"
-                # Extract structured fields from cached text
-                fields = extract_structured_fields(entry["text"])
-                for k, v in fields.items():
-                    if k == "legal_acts_cited":
-                        # Merge with acts from detail page
-                        existing = set(record.get("legal_acts_cited", []))
-                        existing.update(v)
-                        record["legal_acts_cited"] = sorted(existing)
-                    else:
-                        record[k] = v
-                stats["skipped"] += 1
-                processed += 1
-                continue
+        entry = manifest_index.get(pdf_url)
+        if entry and entry.get("text"):
+            apply_pdf_text(record, entry["text"], entry.get("text_source", "pdf"))
+            stats["skipped"] += 1
+            processed += 1
+            continue
+
+        # A scan already downloaded once. Its text layer is still empty, so
+        # downloading it again only helps if OCR can run and has not already
+        # come back empty-handed.
+        if entry and entry.get("ocr_required") and (
+                tesseract is None or entry.get("ocr_attempted")):
+            stats["scans_unread"] += 1
+            processed += 1
+            continue
 
         if delay > 0:
             time.sleep(delay)
@@ -551,17 +582,12 @@ def process_pdfs(records, session, pdf_dir, manifest_path, output_path, delay,
 
         stats["downloaded"] += 1
 
-        # Extract text
         text, page_count = extract_text_from_pdf(dest)
         ocr_needed = len(text.strip()) < OCR_THRESHOLD
+        text_source = "pdf"
 
-        if ocr_needed:
-            stats["ocr_required"] += 1
-
-        # Update manifest
         entry = {
             "url": pdf_url,
-            "local_path": dest,
             "filename": filename,
             "case_reference": case_ref,
             "page_count": page_count,
@@ -569,23 +595,24 @@ def process_pdfs(records, session, pdf_dir, manifest_path, output_path, delay,
             "ocr_required": ocr_needed,
             "downloaded_at": datetime.now(timezone.utc).isoformat(),
         }
+
+        if ocr_needed:
+            stats["ocr_required"] += 1
+            ocr_text = ocr_pdf(dest, tesseract) if tesseract else None
+            if ocr_text is not None:
+                entry["ocr_attempted"] = True
+                if len(ocr_text.strip()) > len(text.strip()):
+                    text, text_source = ocr_text, "ocr"
+                    entry["char_count"] = len(text)
+                    stats["ocr_read"] += 1
+
         if text.strip():
             entry["text"] = text
-            record["full_text"] = text
-            record["text_source"] = "pdf"
+            entry["text_source"] = text_source
+            apply_pdf_text(record, text, text_source)
             stats["extracted"] += 1
 
-            # Extract structured fields from PDF text
-            fields = extract_structured_fields(text)
-            for k, v in fields.items():
-                if k == "legal_acts_cited":
-                    existing = set(record.get("legal_acts_cited", []))
-                    existing.update(v)
-                    record["legal_acts_cited"] = sorted(existing)
-                else:
-                    record[k] = v
-
-        manifest["pdfs"].append(entry)
+        # Replaces any earlier entry for this PDF rather than adding another.
         manifest_index[pdf_url] = entry
         processed += 1
 
@@ -595,13 +622,14 @@ def process_pdfs(records, session, pdf_dir, manifest_path, output_path, delay,
 
         # Save periodically
         if processed % SAVE_EVERY == 0:
+            manifest["pdfs"] = list(manifest_index.values())
             save_manifest(manifest, manifest_path)
             # Checkpoint the merged set — writing `records` alone would
             # truncate the file mid-run on a partial crawl.
             save_decisions(merge_records(existing_records, records), output_path)
             print(f"  [Saved progress at {processed}]")
 
-    # Final manifest save
+    manifest["pdfs"] = list(manifest_index.values())
     manifest["metadata"] = {
         "last_run": datetime.now(timezone.utc).isoformat(),
         "total_pdfs": len(manifest["pdfs"]),
@@ -613,7 +641,47 @@ def process_pdfs(records, session, pdf_dir, manifest_path, output_path, delay,
     print(f"    Text extracted: {stats['extracted']}")
     print(f"    Skipped (cached): {stats['skipped']}")
     print(f"    Errors: {stats['errors']}")
-    print(f"    OCR required: {stats['ocr_required']}")
+    print(f"    OCR required: {stats['ocr_required']} (read with OCR: {stats['ocr_read']})")
+    if stats["scans_unread"]:
+        reason = ("install Tesseract and re-run to read them" if tesseract is None
+                  else "OCR found no text in them")
+        print(f"    Scans without text, not downloaded again: {stats['scans_unread']} "
+              f"({reason})")
+
+
+def index_manifest(entries):
+    """One manifest entry per PDF URL, in first-seen order.
+
+    Earlier versions appended an entry on every download, so a scan fetched
+    each week accumulated one copy per refresh. Where copies disagree, one
+    with text beats one without; otherwise the latest wins.
+
+    Drops `local_path`, which recorded where the PDF was saved on whichever
+    machine ran the scraper. Nothing read it, and the manifest is public.
+    """
+    index = {}
+    for entry in entries:
+        url = entry.get("url")
+        if not url:
+            continue
+        entry = {k: v for k, v in entry.items() if k != "local_path"}
+        previous = index.get(url)
+        if previous and previous.get("text") and not entry.get("text"):
+            continue
+        index[url] = entry
+    return index
+
+
+def apply_pdf_text(record, text, text_source):
+    """Give a record its decision text and the fields extracted from it."""
+    record["full_text"] = text
+    record["text_source"] = text_source
+    for k, v in extract_structured_fields(text).items():
+        if k == "legal_acts_cited":
+            # Merge with the Act named on the detail page
+            record["legal_acts_cited"] = sorted(set(record.get("legal_acts_cited", [])) | set(v))
+        else:
+            record[k] = v
 
 
 # --- Save helpers ---
