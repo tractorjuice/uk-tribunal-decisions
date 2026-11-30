@@ -143,8 +143,8 @@ them.
 | Date range | 2001-05-28 to 2026-11-24 |
 | Categories | 14 |
 | Tribunal regions | 15 |
-| With applicant | 19,331 (95.6%) |
-| With respondent | 19,360 (95.7%) |
+| With applicant | 18,850 (93.2%) |
+| With respondent | 18,707 (92.5%) |
 | With tribunal members | 16,843 (83.3%) |
 | With presiding judge | 16,843 (83.3%) |
 | With decision outcome | 11,259 (55.7%) |
