@@ -7,7 +7,10 @@ each decision to extract:
   - Full decision text (hidden_indexable_content)
   - PDF attachment URLs and metadata
   - Content UUID
-  - Applicant/respondent details parsed from the text
+  - The type of application, parsed from the text
+
+Applicant and respondent are read from the text by extract_structured_fields.py,
+which must run after this.
 
 Saves progress incrementally to avoid data loss on interruption.
 
@@ -188,33 +191,13 @@ def extract_attachments(details: dict) -> list:
     return result
 
 
-def extract_parties(text: str) -> dict:
-    """Try to extract applicant/respondent from decision text."""
-    parties = {}
+def extract_application_type(text: str):
+    """The type of application named in the decision text, or None.
 
-    # Try to find applicant(s)
-    app_match = re.search(
-        r'Applicants?\s*(?:\/\s*Tenants?)?\s*:?\s*(.+?)(?:\n|Respondent|Representative)',
-        text, re.IGNORECASE | re.DOTALL
-    )
-    if app_match:
-        applicant = app_match.group(1).strip()
-        applicant = re.sub(r'\s+', ' ', applicant)
-        if len(applicant) < 300:
-            parties["applicant"] = applicant
-
-    # Try to find respondent(s)
-    resp_match = re.search(
-        r'Respondents?\s*(?:\/\s*Landlords?)?\s*:?\s*(.+?)(?:\n|Representative|Solicitor|Type of|Date of|Tribunal)',
-        text, re.IGNORECASE | re.DOTALL
-    )
-    if resp_match:
-        respondent = resp_match.group(1).strip()
-        respondent = re.sub(r'\s+', ' ', respondent)
-        if len(respondent) < 300:
-            parties["respondent"] = respondent
-
-    # Try to find legal basis / type of application
+    This used to read applicant and respondent too, with patterns looser than
+    stage 3's that took any text after the word "Applicant". Stage 3 now
+    recomputes both on every run, so they are left to it.
+    """
     type_match = re.search(
         r'Type of (?:Application|application)\s*:?\s*(.+?)(?:\n|Tribunal|Date)',
         text, re.IGNORECASE
@@ -223,9 +206,8 @@ def extract_parties(text: str) -> dict:
         app_type = type_match.group(1).strip()
         app_type = re.sub(r'\s+', ' ', app_type)
         if len(app_type) < 200:
-            parties["application_type"] = app_type
-
-    return parties
+            return app_type
+    return None
 
 
 def is_pdf_attachment(att: dict) -> bool:
@@ -268,10 +250,9 @@ def process_decision(path: str, session: requests.Session) -> dict:
         "pdf_urls": [a["url"] for a in attachments if a["url"] and is_pdf_attachment(a)],
     }
 
-    parties = extract_parties(full_text) if full_text else {}
-    for key in ("applicant", "respondent", "application_type"):
-        if parties.get(key):
-            fields[key] = parties[key]
+    application_type = extract_application_type(full_text) if full_text else None
+    if application_type:
+        fields["application_type"] = application_type
 
     return fields
 
@@ -448,13 +429,11 @@ def main():
     # Summary stats
     with_text = sum(1 for d in decisions if d.get("full_text"))
     with_pdfs = sum(1 for d in decisions if d.get("pdf_urls"))
-    with_applicant = sum(1 for d in decisions if d.get("applicant"))
     total_pdfs = sum(len(d.get("pdf_urls", [])) for d in decisions)
 
     print(f"\nDecisions with full text: {with_text:,}/{total:,}")
     print(f"Decisions with PDFs: {with_pdfs:,}/{total:,}")
     print(f"Total PDF attachments: {total_pdfs:,}")
-    print(f"Decisions with applicant parsed: {with_applicant:,}/{total:,}")
 
 
 if __name__ == "__main__":

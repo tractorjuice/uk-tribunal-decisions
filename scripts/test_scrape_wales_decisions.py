@@ -12,6 +12,8 @@ entry for each. After fourteen refreshes the committed manifest held fourteen
 copies of every scan, and none of those decisions could be found by search.
 """
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -248,6 +250,41 @@ class TestScansAreReadWithOcr(PdfPhase):
 
         self.assertEqual(second["full_text"], first["full_text"])
         self.assertEqual(second["text_source"], "ocr")
+
+
+class TestFieldsAreReadAgainFromStoredText(unittest.TestCase):
+    """A decision with text is not fetched again, and its stored record was
+    reused as it was. Fields extracted by an older, wrong version of the
+    extraction code stayed for good; a run now extracts them again from the
+    stored text, as stage 3 does for England."""
+
+    def test_a_run_replaces_fields_from_an_older_extractor(self):
+        header = ("RESIDENTIAL PROPERTY TRIBUNAL\r\nLEASEHOLD VALUATION TRIBUNAL\r\n"
+                  "Reference: LVT/0002/01/24\r\n")
+        named = {"url": wales.BASE_URL + "/named", "pdf_url": TEXT_URL,
+                 "full_text": header + "Applicant : Mr K Example\r\nRespondent : Example County Council\r\n",
+                 "text_source": "pdf", "applicant": "Landlord", "respondent": "Members of",
+                 "legal_acts_cited": ["Housing Act 2004"]}
+        unnamed = {"url": wales.BASE_URL + "/unnamed", "pdf_url": SCAN_URL,
+                   "full_text": header + "The Applicant objects to the rent.\r\n",
+                   "text_source": "ocr", "applicant": "objects to the rent."}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "wales.json"
+            output.write_text(json.dumps({"metadata": {}, "decisions": [named, unnamed]}))
+            argv = ["scrape_wales_decisions.py", "--output", str(output), "--skip-pdfs"]
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(wales, "create_session", return_value=RefusingSession()), \
+                 mock.patch.object(wales, "scrape_list_pages", return_value=[]), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                wales.main()
+            named, unnamed = json.loads(output.read_text())["decisions"]
+
+        self.assertEqual((named["applicant"], named["respondent"]),
+                         ("Mr K Example", "Example County Council"))
+        self.assertEqual(named["legal_acts_cited"], ["Housing Act 2004"])  # from the detail page
+        self.assertNotIn("applicant", unnamed)
+        self.assertEqual(unnamed["text_source"], "ocr")
 
 
 if __name__ == "__main__":

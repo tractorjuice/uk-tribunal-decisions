@@ -25,7 +25,7 @@ python3 scripts/full_dataset_store.py push [--input FILE] [--allow-shrink]
 # England, in order
 python3 scripts/scrape_tribunal_decisions.py [--output FILE] [--batch-size N]
 python3 scripts/enrich_tribunal_decisions.py [--input FILE] [--output FILE] [--concurrency N]
-python3 scripts/extract_structured_fields.py [--input FILE] [--output FILE] [--overwrite]
+python3 scripts/extract_structured_fields.py [--input FILE] [--output FILE]
 
 # Optional: decisions whose text is only in an attached PDF
 python3 scripts/fetch_pdfs.py [--sample N] [--all]
@@ -65,8 +65,9 @@ python3 scripts/verify_data.py [--strict]
 
 3. **Field extractor** (`extract_structured_fields.py`) — regex extraction from
    `full_text`, no network, ~45s. Also repairs `decision_date`, `region_code`
-   and `case_reference`. Fields in `RECOMPUTED_FIELDS` are cleared before each
-   run so output from an older version cannot survive.
+   and `case_reference`. Fields in `RECOMPUTED_FIELDS`, the parties among
+   them, are cleared before each run so output from an older version cannot
+   survive.
 
 4. **PDF fetcher** (`fetch_pdfs.py`) — downloads and extracts text for decisions
    with no inline text. PDFs go to gitignored `data/pdfs/`; the manifest records
@@ -79,7 +80,9 @@ python3 scripts/verify_data.py [--strict]
    refresh does not install it. The committed `wales_pdf_manifest.json` keeps
    each PDF's text, one entry per URL, so a scan is read once, on a machine
    that has Tesseract, and every later refresh reuses that text. A scan already
-   in the manifest is not downloaded again unless OCR can run on it.
+   in the manifest is not downloaded again unless OCR can run on it. Every
+   run extracts the fields again from each decision's stored text, as stage 3
+   does for England.
 
 6. **Site builder** (`build_site_data.py`) — writes `docs/data/decisions.json`,
    the sharded search index, hub pages, the sitemap, and the generated blocks in
@@ -107,6 +110,13 @@ These all caused real, published defects.
   search for.** A 5% cut deleted the entire legal vocabulary; an 80% cut deleted
   "landlord", "tenant" and "tribunal". There is no ceiling now — only stopwords
   are excluded. `verify_data.py` asserts specific legal terms are findable.
+- **PDF headers often come out as columns.** Every label, then every colon,
+  then every value, so the word after "Applicant" is "Representative".
+  Patterns that accepted any whitespace after a label published about 2,400
+  such labels and sentence fragments as parties. A label must now start a line
+  and be followed by a colon, a tab or the end of the line; values that are
+  themselves labels are rejected, and an unreadable header gives no party
+  rather than a guess. See `_NOT_A_NAME` and the tests in `test_extraction.py`.
 - **`FRONTEND_FIELDS` is an allowlist.** It replaced a denylist that shipped
   9.7 MB of never-read fields to every visitor.
 - **`Path.exists()` is true for an unfetched Git LFS pointer.** `build_site_data.py`
@@ -121,8 +131,8 @@ These all caused real, published defects.
 
 All data files are `{ "metadata": {...}, "decisions": [...] }`.
 
-The enriched file adds `full_text`, `attachments`, `pdf_urls`, `applicant`,
-`respondent`, `application_type`, `content_id`; extraction adds
+The enriched file adds `full_text`, `attachments`, `pdf_urls`,
+`application_type`, `content_id`; extraction adds `applicant`, `respondent`,
 `tribunal_members`, `presiding_judge`, `decision_outcome`, `financial_amounts`
 (floats), `hearing_date` (ISO 8601), `legal_acts_cited`, and `text_source`
 (`"pdf"`, or `"ocr"` for Wales scans) where the text came from a PDF. Wales

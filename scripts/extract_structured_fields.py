@@ -4,7 +4,7 @@ Extract structured fields from tribunal decision full_text using regex.
 
 Reads tribunal_decisions_full.json and extracts additional structured fields
 from the existing full_text content:
-  - Improved applicant/respondent (adds Tenant/Landlord/Lessee/Freeholder patterns)
+  - Applicant and respondent, from the header block
   - Tribunal members and presiding judge
   - Decision outcome
   - Financial amounts (£ values)
@@ -12,7 +12,7 @@ from the existing full_text content:
   - Legal acts cited
 
 Usage:
-    python3 extract_structured_fields.py [--input FILE] [--output FILE] [--overwrite]
+    python3 extract_structured_fields.py [--input FILE] [--output FILE]
 """
 
 import argparse
@@ -32,6 +32,8 @@ REGION_CODE_ALTERNATION = '|'.join(sorted(VALID_REGION_CODES, key=lambda c: (-le
 # Derived purely from full_text, with no upstream source, so each run owns them
 # completely — see the clearing step in main().
 RECOMPUTED_FIELDS = (
+    'applicant',
+    'respondent',
     'tribunal_members',
     'presiding_judge',
     'decision_outcome',
@@ -42,44 +44,113 @@ RECOMPUTED_FIELDS = (
 
 
 # --- Applicant / Respondent extraction ---
+#
+# The parties are named in the header block at the top of a decision, where
+# each label starts a line and its value follows:
+#
+#   Applicant : Mr A Smith              label, colon, value
+#   Applicant \n : \n Mr A Smith        the same, split over lines
+#   Landlord <tab> Example Homes Ltd    a table row
+#   Tenant \n Mr A Smith                a label alone, the value below it
+#   APPLICANT Mr A Smith                a label in capitals, then the value
+#   Landlord Example Homes Ltd          the same in a rent notice, a fixed form
+#
+# Many PDFs come out as columns instead: every label, then every colon, then
+# every value. There a label is followed by the next label, or a colon by the
+# next colon, and which value belongs to which label cannot be told, so those
+# give no party rather than a wrong one. The old patterns accepted any
+# whitespace after a label and so published "Representative", "Type of
+# Application" and the rest of any sentence that started with "Applicant".
 
-def extract_applicant(text):
-    """Extract applicant name from full_text, trying multiple patterns."""
-    # Pattern priority: Applicant > Tenant > Lessee
-    patterns = [
-        r'Applicants?\s*(?:/\s*(?:Tenant|Lessee)s?)?\s*[\t :]+\s*(.+?)(?:\n|Respondent|Representative|Landlord|Freeholder)',
-        r'Applicants?\s*[\t :]+\s*(.+?)(?:\n|Respondent|Representative|Landlord|Freeholder)',
-        r'Tenants?\s*[\t :]+\s*(.+?)(?:\n|Landlord|Representative|Address|Type of|Date|Tribunal)',
-        r'Lessees?\s*[\t :]+\s*(.+?)(?:\n|Landlord|Freeholder|Representative|Type of|Date|Tribunal)',
-    ]
-    for pat in patterns:
-        m = re.search(pat, text, re.IGNORECASE | re.DOTALL)
+# The header block is near the top. Further in, a line starting with a label is
+# a heading or a wrapped sentence.
+PARTY_HEADER_CHARS = 6000
+
+_HSPACE = r'[^\S\r\n]'
+_ROLE = r'(?:tenant|landlord|lessee|freeholder|leaseholder)s?'
+
+# "Applicant tenant", "Applicant (Tenant)", "Respondent / Landlord", "Applicant/Claimant"
+_ROLE_QUALIFIERS = (r'(?:\s*(?:\([^()\r\n]{1,40}\)|/' + _HSPACE + r'*(?:' + _ROLE
+                    + r'|claimants?|defendants?)|' + _ROLE + r'))*')
+
+
+def _party_line(label, space_separates):
+    """Label, then a colon, a tab or the end of the line; then the next text.
+
+    A label in capitals needs only a space: it cannot be the first word of a
+    sentence, as "Applicant objects to the rent" is. So does any label in a
+    rent notice, whose form prints "Landlord Example Homes Ltd".
+    """
+    separator = r'\s*:|' + _HSPACE + r'*\t|' + _HSPACE + r'*(?=\r?\n)'
+    if space_separates:
+        separator += r'|' + _HSPACE + r'+'
+    return re.compile(
+        r'^' + _HSPACE + r'*(?:the' + _HSPACE + r'+)?'
+        + r'(?:(?:claimant|defendant|appellant)s?' + _HSPACE + r'*/' + _HSPACE + r'*)?'
+        + r'(?:' + label + r's?' + _ROLE_QUALIFIERS + r'(?:' + separator + r')'
+        + r'|(?-i:' + label.upper() + r'S?)' + _HSPACE + r'+)'
+        + r'\s*([^\r\n]*)',
+        re.IGNORECASE | re.MULTILINE)
+
+
+# In order of preference.
+APPLICANT_LABELS = ('applicant', 'tenant', 'lessee')
+RESPONDENT_LABELS = ('respondent', 'landlord', 'freeholder')
+
+_PARTY_LINES = {(label, in_notice): _party_line(label, in_notice)
+                for label in APPLICANT_LABELS + RESPONDENT_LABELS
+                for in_notice in (False, True)}
+
+_RENT_NOTICE = re.compile(r'notice of the tribunal decision', re.IGNORECASE)
+
+# What follows a label when the value is missing or elsewhere.
+_NOT_A_NAME = re.compile(
+    r'^(?:'
+    # another label: "Respondent (Landlord) :", "Applicant’s", "Representative"
+    r'(?:the\s+)?(?:(?:first|second|third)\s+)?(?:applicants?|respondents?)\b'
+    r'|(?:representatives?|represented by|type of|tribunal|members of|date|dated|venue|hearing'
+    r'|address|in the matter|file ref)\b'
+    # a label standing alone: "Tenant", "Landlord :", "Tenant’s Representative".
+    # "The Leaseholders" is a party, though.
+    r'|(?:' + _ROLE + r'|application|property|premises|case ref(?:erence)?|hmcts code)'
+    r'(?:\W*$|\s*[:(’\'])'
+    r'|(?:and|act)\b'                        # an Act's title wrapped in capitals
+    r'|-?and-?\W*$'                         # "Applicant -and- Respondent"
+    r'|(?:\d+\.\s*)?the (?:fair )?rent is\b'  # rent notices with the names left blank
+    r'|(?:[2-9]|\d{2,})\.\s'                # a numbered paragraph; party lists start at 1
+    r')',
+    re.IGNORECASE)
+
+# Lower case is a sentence carrying on, except for these.
+_LOWER_CASE_PARTY = re.compile(r'(?:the|various|persons|all)\b')
+
+
+def _extract_party(text, labels):
+    head = text[:PARTY_HEADER_CHARS]
+    in_notice = bool(_RENT_NOTICE.search(head))
+    for label in labels:
+        m = _PARTY_LINES[label, in_notice].search(head)
         if m:
-            val = m.group(1).strip()
-            val = re.sub(r'\s+', ' ', val)
-            val = val.strip(' \t:')
-            if 3 < len(val) < 300 and not _is_noise(val):
+            val = re.sub(r'\s+', ' ', m.group(1)).strip(' :')
+            if _is_party_name(val):
                 return val
     return None
+
+
+def _is_party_name(val):
+    if not 3 < len(val) < 300 or _is_noise(val) or _NOT_A_NAME.match(val):
+        return False
+    return not (val[0].islower() and not _LOWER_CASE_PARTY.match(val))
+
+
+def extract_applicant(text):
+    """The applicant (or tenant, or lessee) named in the header, or None."""
+    return _extract_party(text, APPLICANT_LABELS)
 
 
 def extract_respondent(text):
-    """Extract respondent name from full_text, trying multiple patterns."""
-    patterns = [
-        r'Respondents?\s*(?:/\s*(?:Landlord|Freeholder)s?)?\s*[\t :]+\s*(.+?)(?:\n|Representative|Solicitor|Type of|Date|Tribunal|Venue)',
-        r'Respondents?\s*[\t :]+\s*(.+?)(?:\n|Representative|Solicitor|Type of|Date|Tribunal|Venue)',
-        r'Landlords?\s*[\t :]+\s*(.+?)(?:\n|Tenant|Representative|Address|Type of|Date|Tribunal)',
-        r'Freeholders?\s*[\t :]+\s*(.+?)(?:\n|Tenant|Lessee|Representative|Type of|Date|Tribunal)',
-    ]
-    for pat in patterns:
-        m = re.search(pat, text, re.IGNORECASE | re.DOTALL)
-        if m:
-            val = m.group(1).strip()
-            val = re.sub(r'\s+', ' ', val)
-            val = val.strip(' \t:')
-            if 3 < len(val) < 300 and not _is_noise(val):
-                return val
-    return None
+    """The respondent (or landlord, or freeholder) named in the header, or None."""
+    return _extract_party(text, RESPONDENT_LABELS)
 
 
 def _is_noise(val):
@@ -694,17 +765,13 @@ def extract_all_fields(decision):
 
     fields = {}
 
-    # Applicant - only extract if not already set
-    if not decision.get("applicant"):
-        applicant = extract_applicant(text)
-        if applicant:
-            fields["applicant"] = applicant
+    applicant = extract_applicant(text)
+    if applicant:
+        fields["applicant"] = applicant
 
-    # Respondent - only extract if not already set
-    if not decision.get("respondent"):
-        respondent = extract_respondent(text)
-        if respondent:
-            fields["respondent"] = respondent
+    respondent = extract_respondent(text)
+    if respondent:
+        fields["respondent"] = respondent
 
     # Tribunal members (always extract, new field)
     members = extract_tribunal_members(text)
@@ -752,11 +819,6 @@ def main():
         "--output", "-o",
         default=None,
         help="Output JSON file (default: same as input)",
-    )
-    parser.add_argument(
-        "--overwrite",
-        action="store_true",
-        help="Overwrite existing applicant/respondent fields",
     )
     args = parser.parse_args()
 
@@ -807,8 +869,6 @@ def main():
 
     start_time = time.time()
     extraction_stats = {
-        "applicant_added": 0,
-        "respondent_added": 0,
         "tribunal_members": 0,
         "presiding_judge": 0,
         "decision_outcome": 0,
@@ -822,11 +882,6 @@ def main():
         if not decision.get("full_text"):
             continue
 
-        if args.overwrite:
-            # Clear existing fields for re-extraction
-            for field in ["applicant", "respondent"]:
-                decision.pop(field, None)
-
         fields = extract_all_fields(decision)
 
         # These are recomputed from scratch on every run. If extraction finds
@@ -836,16 +891,7 @@ def main():
             if key not in fields:
                 decision.pop(key, None)
 
-        # Apply extracted fields
-        for key, value in fields.items():
-            if key == "applicant" and not decision.get("applicant"):
-                decision["applicant"] = value
-                extraction_stats["applicant_added"] += 1
-            elif key == "respondent" and not decision.get("respondent"):
-                decision["respondent"] = value
-                extraction_stats["respondent_added"] += 1
-            else:
-                decision[key] = value
+        decision.update(fields)
 
         # Track new field stats
         if "tribunal_members" in fields:

@@ -40,6 +40,7 @@ except ImportError:
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 from extract_structured_fields import (
+    RECOMPUTED_FIELDS,
     extract_applicant,
     extract_respondent,
     extract_tribunal_members,
@@ -676,9 +677,21 @@ def apply_pdf_text(record, text, text_source):
     """Give a record its decision text and the fields extracted from it."""
     record["full_text"] = text
     record["text_source"] = text_source
-    for k, v in extract_structured_fields(text).items():
+    apply_text_fields(record)
+
+
+def apply_text_fields(record):
+    """Set the fields extracted from a record's text, replacing earlier ones.
+
+    The Acts cited are merged with the one named on the detail page. Every
+    other field comes only from the text, so a value that an older version of
+    the extraction found and this one does not is removed.
+    """
+    for field in RECOMPUTED_FIELDS:
+        if field != "legal_acts_cited":
+            record.pop(field, None)
+    for k, v in extract_structured_fields(record["full_text"]).items():
         if k == "legal_acts_cited":
-            # Merge with the Act named on the detail page
             record["legal_acts_cited"] = sorted(set(record.get("legal_acts_cited", [])) | set(v))
         else:
             record[k] = v
@@ -838,6 +851,13 @@ def main():
     # drops a whole fiscal year. Writing `records` directly would delete every
     # decision this run happened not to reach.
     merged = merge_records(existing_records, records)
+
+    # A decision whose text was read in an earlier run keeps the fields that
+    # were extracted then, however the extraction has changed since. Extract
+    # them again from the stored text, as stage 3 does for England.
+    for r in merged:
+        if r.get("full_text"):
+            apply_text_fields(r)
 
     if len(merged) < len(existing_records) and not args.allow_shrink:
         print(f"\nERROR: refusing to write {len(merged)} decisions over the "
