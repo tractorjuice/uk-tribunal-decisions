@@ -117,6 +117,16 @@ These all caused real, published defects.
   and be followed by a colon, a tab or the end of the line; values that are
   themselves labels are rejected, and an unreadable header gives no party
   rather than a guess. See `_NOT_A_NAME` and the tests in `test_extraction.py`.
+- **What follows a heading is not always what the heading names.** `DECISION`
+  is the title on most cover pages, and under it there comes the copyright
+  line, then another heading, then often the notice that the hearing was
+  remote. Taking the next block published about 3,600 of those as outcomes, a
+  third of the field, along with section 44 of the Housing and Planning Act
+  2016 ("Where the First-tier Tribunal decides to make a rent repayment
+  order") quoted in the reasons. The lines under a decision heading are now
+  read one at a time: furniture is passed over, any other heading ends the
+  search, and a paragraph is kept only if it says something was decided. See
+  `_outcome_candidates` and `TestDecisionOutcome`.
 - **`FRONTEND_FIELDS` is an allowlist.** It replaced a denylist that shipped
   9.7 MB of never-read fields to every visitor.
 - **`Path.exists()` is true for an unfetched Git LFS pointer.** `build_site_data.py`
