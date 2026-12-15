@@ -315,57 +315,268 @@ def extract_presiding_judge(members):
 
 
 # --- Decision outcome extraction ---
+#
+# The outcome is the first statement of what the tribunal decided. Three
+# places are tried in turn:
+#
+#   1. the first paragraph under a heading that announces the decision:
+#      "DECISION", "Decisions of the tribunal", "Summary of the Decision",
+#      "The Tribunal's Determination", "Order", "COSTS DECISION";
+#   2. the first sentence in which the tribunal determines, orders, decides or
+#      grants something;
+#   3. the first statement that the application or appeal is dismissed,
+#      allowed, granted, refused or struck out.
+#
+# DECISION is also the title on the cover page of most decisions. What follows
+# it there is the copyright line, then another heading, then often a notice
+# that the hearing was held remotely. So the lines under a heading are read
+# one at a time: furniture is passed over, a further decision heading is
+# followed, and any other heading ends the search under that heading.
+# Whatever is found must then say what was decided (_FINDING_RE) and must not
+# be a paragraph that opens a decision without deciding anything
+# (_NOT_A_FINDING_RE). If it fails, the next heading is tried, and so on down
+# the list above. A decision with no such statement gets no outcome.
 
-def extract_decision_outcome(text):
-    """Extract a brief decision outcome summary."""
-    # Look for numbered decision items after DECISION header
-    m = re.search(
-        r'DECISION\s*\n+\s*(?:Decisions? of the Tribunal\s*\n+\s*)?(?:\(?1\)?\s*)?(.+?)(?:\n\s*\(?2\)|\n\s*\n|$)',
-        text, re.DOTALL
-    )
-    if m:
-        outcome = m.group(1).strip()
-        outcome = re.sub(r'\s+', ' ', outcome)
-        if 10 < len(outcome) < 500:
-            return outcome
+_TRIBUNAL = r"(?:the\s+)?(?:first[\s-]*tier\s+)?(?:tribunal|ftt)(?:[’']s)?"
 
-    # Look for "The tribunal determines/orders/decides"
-    m = re.search(
-        r'(?:The )?[Tt]ribunal\s+(determines|orders|decides|grants)\s+(.+?)(?:\.\s|\n\s*\n)',
-        text, re.DOTALL
-    )
-    if m:
-        outcome = "The tribunal " + m.group(1) + " " + m.group(2).strip()
-        outcome = re.sub(r'\s+', ' ', outcome)
-        if len(outcome) < 500:
-            return outcome
-
-    # Look for "application is dismissed/allowed/refused"
-    m = re.search(
-        r'(?:The )?(?:application|appeal)\s+is\s+(dismissed|allowed|granted|refused|struck out)(.{0,200}?)(?:\.\s|\n)',
-        text, re.IGNORECASE | re.DOTALL
-    )
-    if m:
-        outcome = m.group(0).strip()
-        outcome = re.sub(r'\s+', ' ', outcome)
-        if len(outcome) < 500:
-            return outcome
-
-    return None
-
-
-OUTCOME_NOISE_RE = re.compile(
-    r'^(?:the\s+)?(?:decision|determination)(?:\s+of\s+the\s+tribunal)?[\s.:_-]*$',
+# A line that is nothing but a heading announcing the decision. "Reasons for
+# the decision" is not one, and nor is "Determination" on its own: under
+# either the first paragraph is usually where the reasoning starts.
+_DECISION_HEADING_RE = re.compile(
+    r"^(?![\W\d_]*(?:the\s+)?determinations?[\W_]*$)"
+    r"[\W\d_]*"
+    r"(?:(?:the|summary|of|costs|varied|final|interim|further"
+    r"|provisional|supplemental|amended|corrected|revised|reasoned|substantive"
+    r"|first[\s-]*tier|tribunal(?:[’']s)?|ftt)\s+)*"
+    r"(?:decisions?|determinations?|orders?)"
+    r"(?:\s+(?:summary|and\s+orders?|and\s+reasons))?"
+    r"(?:\s+(?:of|made\s+by|by|in)\s+" + _TRIBUNAL + r")?"
+    r"(?:\s*[:–-]\s*summary)?"
+    r"[\s:.–-]*$",
     re.IGNORECASE,
 )
+
+# Lines between a heading and its text that say nothing: the copyright line,
+# rules, page numbers, a list marker on a line of its own, the tribunal's
+# name, and a note that the decision was amended or corrected.
+_OUTCOME_FURNITURE_RE = re.compile(
+    r"^.{0,40}crown\s*copy\s*right.{0,60}$"
+    r"|^[\W\d_]*$"
+    r"|^[\W_]*page\s+\d+(?:\s+of\s+\d+)?[\W_]*$"
+    r"|^[\W_]*first[\s-]*tier\s+tribunal[\W_]*(?:property\s+chamber)?[\W_]*"
+    r"(?:residential\s+property)?[\W_]*$"
+    r"|^[\W_]*property\s+chamber[\W_]*(?:residential\s+property)?[\W_]*$"
+    r"|^[\W_]*residential\s+property[\W_]*$"
+    r"|^[\W_]*(?:amended|corrected|reviewed|revised|with\s+corrections)\b.{0,70}$",
+    re.IGNORECASE,
+)
+
+# "(1)", "1.", "a)", "(iv)" or a bullet.
+_LIST_MARKER = (
+    r"\(\s*(?:\d{1,3}|[A-Za-z]|[ivxIVX]{1,4})\s*\)"
+    r"|(?:\d{1,3}|[A-Za-z]|[ivxIVX]{1,4})\s*[.)](?!\d)"
+    r"|[•·*]"
+)
+# A bare paragraph number ("28 The Tribunal ..."), but not the day of a date
+# ("20 October 2025 ..."). The number of a house looks the same ("162 Example
+# Road"), so in the middle of a paragraph this is only a new item when the
+# line before it finished a sentence.
+_BARE_NUMBER = (
+    r"\d{1,3}(?=\s+[A-Z])(?!\s+(?:January|February|March|April|May|June|July"
+    r"|August|September|October|November|December)\b)"
+)
+_LIST_MARKER_RE = re.compile(r"^\s*(?:" + _LIST_MARKER + r")\s*")
+_ANY_MARKER_RE = re.compile(r"^\s*(?:" + _LIST_MARKER + r"|" + _BARE_NUMBER + r")\s*")
+
+# Words that say something was decided, or an amount of money.
+_FINDING_RE = re.compile(
+    r"\b(?:determine[sd]?|grant(?:s|ed)?|dismiss(?:es|ed)?|refuse[sd]?"
+    r"|allow(?:s|ed)?|order(?:s|ed)?|payable|str(?:uck|ikes?)\s+out"
+    r"|confirm(?:s|ed)?|var(?:y|ies|ied)|quash(?:es|ed)?|revoke[sd]?"
+    r"|dispens\w+|registered|appoint(?:s|ed)?|breach(?:es|ed)?|entitled"
+    r"|jurisdiction|satisfied|finds?|found|makes?|decide[sd]?|declare[sd]?"
+    r"|conclude[sd]?|shall|liable|recoverable|reduce[sd]?|cancel(?:s|led)?"
+    r"|remove[sd]?|substitute[sd]?|stay(?:s|ed)|extend(?:s|ed)?|consents?"
+    r"|withdr(?:aws?|ew|awn)|set\s+aside|uph(?:olds?|eld)|remit(?:s|ted)?"
+    r"|succeeds?|successful|fails?|failed|valid|invalid)\b"
+    r"|£\s*\d",
+    re.IGNORECASE,
+)
+
+# Openings of paragraphs that begin a decision without deciding anything: the
+# notice that a hearing was remote, standard notes, and the account of what
+# was applied for. Several contain a word from _FINDING_RE ("all issues could
+# be determined on paper", "the Applicant seeks an order").
+_NOT_A_FINDING_RE = re.compile(
+    r"^[\W\d_]*(?:"
+    r"covid|coronavirus"
+    r"|(?:important\W+)?description\s+of\s+(?:hearing|determination)"
+    r"|this\s+has\s+been\s+a\b"
+    r"|this\s+(?:was|is)\s+a\s+remote"
+    r"|this\s+is\s+a\s+formal\s+order"
+    r"|those\s+parts\s+of\s+this\s+decision"
+    r"|in\s+this\s+(?:determination|decision),?\s+statutory\s+references"
+    r"|this\s+determination\s+included"
+    r"|this\s+decision\s+takes\s+effect"
+    r"|(?:introduction|background)\b"
+    r"|this\s+(?:is\s+)?an?\s+application"
+    r"|by\s+an?\s+application"
+    r"|an\s+application\s+(?:was|has)"
+    r"|the\s+applicants?\s+(?:seeks?|sought|applied|appl(?:y|ies)"
+    r"|ha(?:s|ve)\s+applied|made\s+an\s+application)"
+    r"|the\s+application\s+(?:was|is)\s+(?:made|received|dated)"
+    r"|the\s+tribunal\s+(?:has\s+)?received"
+    r")",
+    re.IGNORECASE,
+)
+
+_FINDING_SENTENCE_RE = re.compile(
+    r'(?:The )?[Tt]ribunal\s+(determines|orders|decides|grants)\s+(.+?)(?:\.\s|\n\s*\n)',
+    re.DOTALL,
+)
+
+# What comes just before "the Tribunal determines ..." when the words are a
+# condition or a quotation rather than a finding: "Where the First-tier
+# Tribunal decides to make a rent repayment order" is section 44 of the
+# Housing and Planning Act 2016, and was published as the outcome of several
+# hundred decisions.
+_SUBORDINATE_RE = re.compile(
+    r"\b(?:where|if|when|whether|that|unless|until|before|which|or|how|should"
+    r"|once|as)\s+(?:(?:the|a|an|this)\s+)?(?:first[\s-]*tier\s+)?$",
+    re.IGNORECASE,
+)
+
+# A verb that makes a short line a sentence: "The Respondent is ordered to pay
+# to the Applicant" is the first line of a paragraph, not a heading.
+_CLAUSE_VERB_RE = re.compile(
+    r"\b(?:is|are|was|were|shall|will|must|has|have|does|do)\b", re.IGNORECASE)
+
+_RESULT_RE = re.compile(
+    r'(?:The )?(?:application|appeal)\s+is\s+'
+    r'(dismissed|allowed|granted|refused|struck out)(.{0,200}?)(?:\.\s|\n)',
+    re.IGNORECASE | re.DOTALL,
+)
+
+# How many lines below a heading to look for its first paragraph, and how
+# much of a long paragraph to collect; _cut_outcome() shortens it further.
+_HEADING_REACH = 60
+_PARAGRAPH_LIMIT = 600
+_SENTENCE_LIMIT = 500
+
+
+def _collapse(text):
+    """Text on one line, with each run of whitespace as a single space."""
+    return re.sub(r'\s+', ' ', text).strip()
+
+
+def _strip_list_marker(line):
+    return _ANY_MARKER_RE.sub('', line, count=1).lstrip(' \t.:;,–-')
+
+
+def _starts_new_item(line, previous):
+    if _LIST_MARKER_RE.match(line):
+        return True
+    return bool(_ANY_MARKER_RE.match(line)) and previous[-1:] in '.;'
+
+
+def _is_heading_line(line, following=''):
+    """Whether a line is a heading rather than the start of a paragraph.
+
+    `following` is the line after it. A line of a paragraph wrapped in a PDF
+    can be as short as a heading, but the next line then carries the sentence
+    on in lower case.
+    """
+    stripped = _strip_list_marker(line).strip()
+    if not stripped or len(stripped) > 70:
+        return False
+    if stripped[-1] in '.;,:':
+        return False
+    if '£' in stripped or re.search(r'\d{3}', stripped):
+        return False
+    if _CLAUSE_VERB_RE.search(stripped):
+        return False
+    if following.strip()[:1].islower():
+        return False
+    return len(stripped.split()) <= 9
+
+
+def _paragraph_under(lines, start):
+    """The first paragraph below a decision heading, from lines[start] on.
+
+    None if the first thing below it is another kind of heading.
+    """
+    parts = []
+    for i in range(start, min(start + _HEADING_REACH, len(lines))):
+        stripped = lines[i].strip()
+        following = lines[i + 1] if i + 1 < len(lines) else ''
+        # "The Tribunal determines that:" is finished by the item after it.
+        open_ended = bool(parts) and parts[-1].endswith(':')
+        if not stripped or _OUTCOME_FURNITURE_RE.search(stripped):
+            if parts and not open_ended:
+                break
+            continue
+        if _DECISION_HEADING_RE.match(stripped):
+            if parts:
+                break
+            continue
+        if not parts:
+            if _is_heading_line(stripped, following):
+                return None
+            parts.append(_strip_list_marker(stripped))
+            continue
+        if _is_heading_line(stripped, following) or _NOT_A_FINDING_RE.match(stripped):
+            break
+        if _starts_new_item(stripped, parts[-1]) and not open_ended:
+            break
+        parts.append(stripped)
+        if sum(len(part) for part in parts) > _PARAGRAPH_LIMIT:
+            break
+    return ' '.join(parts) or None
+
+
+def _outcome_candidates(text):
+    """Every place an outcome might be, most reliable first."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if len(line) > 120:
+            continue
+        lowered = line.lower()
+        if 'decision' not in lowered and 'determination' not in lowered and 'order' not in lowered:
+            continue
+        if _DECISION_HEADING_RE.match(line.strip()):
+            paragraph = _paragraph_under(lines, i + 1)
+            if paragraph:
+                yield paragraph
+
+    for m in _FINDING_SENTENCE_RE.finditer(text):
+        if _SUBORDINATE_RE.search(text[max(0, m.start() - 40):m.start()]):
+            continue
+        sentence = _collapse("The tribunal " + m.group(1) + " " + m.group(2))
+        if len(sentence) < _SENTENCE_LIMIT:
+            yield sentence
+
+    for m in _RESULT_RE.finditer(text):
+        result = _collapse(m.group(0))
+        if len(result) < _SENTENCE_LIMIT:
+            yield result
+
+
+def extract_decision_outcome(text):
+    """The first statement of what the tribunal decided, or None."""
+    for candidate in _outcome_candidates(text):
+        outcome = _collapse(candidate)
+        if not _is_meaningless_outcome(outcome):
+            return outcome
+    return None
 
 
 def _is_meaningless_outcome(outcome):
     """Whether an extracted outcome says nothing about the outcome.
 
-    PDF layout rules ("______"), bare section headings ("The Decision of the
-    Tribunal") and fragments with almost no letters were all being published as
-    if they were findings.
+    PDF layout rules ("______"), the copyright line, bare section headings
+    ("The Decision of the Tribunal", "Summary of Decision"), the notice that a
+    hearing was remote and fragments with almost no letters were all being
+    published as if they were findings.
     """
     if not outcome:
         return True
@@ -375,16 +586,19 @@ def _is_meaningless_outcome(outcome):
         return True
     if letters / len(stripped) < 0.5:
         return True
-    return bool(OUTCOME_NOISE_RE.match(stripped))
+    if _OUTCOME_FURNITURE_RE.search(stripped) or _DECISION_HEADING_RE.match(stripped):
+        return True
+    if _NOT_A_FINDING_RE.match(stripped):
+        return True
+    # The finding has to be in the part that is published. A paragraph that
+    # only reaches one further on is usually the reasoning.
+    return not _FINDING_RE.search(_cut_outcome(stripped))
 
 
-def _truncate_outcome(outcome):
-    """Truncate overly long decision outcomes at a sentence boundary."""
-    if _is_meaningless_outcome(outcome):
-        return None
+def _cut_outcome(outcome):
+    """Cut a long outcome at the first sentence end after 200 characters."""
     if len(outcome) <= 200:
         return outcome
-    # Find first sentence boundary after 200 chars
     idx = outcome.find('. ', 200)
     if idx != -1 and idx < 300:
         return outcome[:idx + 1]
@@ -392,6 +606,13 @@ def _truncate_outcome(outcome):
     if len(outcome) > 300:
         return outcome[:297] + '...'
     return outcome
+
+
+def _truncate_outcome(outcome):
+    """The outcome as published, or None if it says nothing."""
+    if _is_meaningless_outcome(outcome):
+        return None
+    return _cut_outcome(outcome)
 
 
 # --- Financial amounts ---

@@ -235,6 +235,311 @@ class TestDecisionOutcome(unittest.TestCase):
         finding = "The application is dismissed because the notice was invalid"
         self.assertEqual(E._truncate_outcome(finding), finding)
 
+    # The layouts below are copied from real decisions, with the details
+    # changed. The first pattern used to take whatever followed the word
+    # DECISION, which on most decisions is the title on the cover page, so the
+    # "outcome" was the copyright line under it, or the next heading, or the
+    # notice that the hearing was held remotely. More than a fifth of the
+    # published outcomes were one of those.
+
+    def outcome(self, text):
+        return E._truncate_outcome(E.extract_decision_outcome(text))
+
+    def test_reads_past_the_copyright_line_on_the_cover_page(self):
+        text = (
+            "Date of Decision               :\t 5 December 2023\r\n\r\n"
+            "_______________________________________________\r\n\r\n"
+            "DECISION\r\n\r\n\r\n\r\n\r\n© CROWN COPYRIGHT 2023\r\n\r\n"
+            "ORDER\r\n"
+            "1.\tThe Tribunal determines that the price payable for the freehold is £1,275.\r\n"
+            "2.\tThe Tribunal makes no order for costs.\r\n"
+        )
+        self.assertEqual(
+            self.outcome(text),
+            "The Tribunal determines that the price payable for the freehold is £1,275.")
+
+    def test_reads_the_finding_under_a_summary_heading(self):
+        text = (
+            "Date of decision \t: \t19 November 2022\r\n\r\n\r\n\r\n"
+            "DECISION  \r\n\r\n\r\n\r\n© CROWN COPYRIGHT   \r\n \r\n\r\n\r\n"
+            "Summary of the Decision of the Tribunal  \r\n\r\n"
+            "The Tribunal determines that there has been a breach of clause 3.16 of the lease.\r\n\r\n"
+            "Background\r\n\r\n"
+            "1. The Applicant is the freeholder of the building.\r\n"
+        )
+        self.assertEqual(
+            self.outcome(text),
+            "The Tribunal determines that there has been a breach of clause 3.16 of the lease.")
+
+    def test_leaves_the_heading_and_the_item_number_out(self):
+        text = (
+            "DECISION\n\n\n"
+            "Decisions of the tribunal\n"
+            "(1)\tThe tribunal determines that the sum of £1,530.16 is payable by the Respondent.\n"
+            "(2)\tThe tribunal makes no order under section 20C.\n"
+        )
+        self.assertEqual(
+            self.outcome(text),
+            "The tribunal determines that the sum of £1,530.16 is payable by the Respondent.")
+
+    def test_skips_the_notice_that_the_hearing_was_remote(self):
+        text = (
+            "DECISION\n\n© CROWN COPYRIGHT 2021\n\n"
+            "Covid-19 pandemic: description of hearing\n\n"
+            "This has been a remote hearing on the papers which has not been objected to by "
+            "the parties. A face to face hearing was not held because all issues could be "
+            "determined on paper.\n\n"
+            "Decisions of the tribunal\n\n"
+            "(1) The tribunal grants dispensation from the consultation requirements.\n"
+        )
+        self.assertEqual(
+            self.outcome(text),
+            "The tribunal grants dispensation from the consultation requirements.")
+
+    def test_a_remote_hearing_notice_joined_to_its_heading_is_skipped(self):
+        text = (
+            "DECISION\n\n"
+            "Covid-19 pandemic: description of hearing: This has been a remote hearing on the "
+            "papers. All issues could be determined on paper.\n\n"
+            "Decision of the tribunal\n"
+            "The application is refused.\n"
+        )
+        self.assertEqual(self.outcome(text), "The application is refused.")
+
+    def test_reads_the_decision_section_when_the_title_is_followed_by_background(self):
+        text = (
+            "DECISION\n\n"
+            "Background\n\n"
+            "1. On 20 October 2025 the Landlord served a notice proposing a new rent of £725 "
+            "per calendar month.\n\n"
+            "Decision\n\n"
+            "20. Therefore, the Tribunal determines the market rent at £504 per calendar month.\n"
+        )
+        self.assertEqual(
+            self.outcome(text),
+            "Therefore, the Tribunal determines the market rent at £504 per calendar month.")
+
+    def test_reads_a_second_title_when_the_first_has_only_the_copyright_line(self):
+        text = (
+            "DECISION\n\n\n\nCROWN COPYRIGHT\n2023\n \n"
+            "DECISION\n\n"
+            "The Tribunal has determined the questions arising under the Mobile Homes Act 1983.\n\n"
+            " THE PARTIES\n"
+        )
+        self.assertEqual(
+            self.outcome(text),
+            "The Tribunal has determined the questions arising under the Mobile Homes Act 1983.")
+
+    def test_a_lead_in_takes_the_item_that_follows_it(self):
+        text = (
+            "DECISION\n\n"
+            "The Tribunal determines that:\n\n"
+            "(1) The service charges for 2021 are payable in full.\n\n"
+            "(2) No order is made under section 20C.\n"
+        )
+        self.assertEqual(
+            self.outcome(text),
+            "The Tribunal determines that: (1) The service charges for 2021 are payable in full.")
+
+    def test_a_paragraph_number_without_a_full_stop_is_left_out(self):
+        text = (
+            "Decision\n"
+            "28 The Tribunal is satisfied that the Property should have been licensed.\n"
+        )
+        self.assertEqual(
+            self.outcome(text),
+            "The Tribunal is satisfied that the Property should have been licensed.")
+
+    def test_reads_the_finding_under_a_costs_decision_title(self):
+        text = (
+            "Date of Decision\t:\t10th April 2025\r\n\r\n\r\n"
+            "COSTS DECISION\r\n\r\n"
+            "(1)\tThe Respondent shall reimburse the Applicant his Tribunal fees totalling £330.\r\n"
+            "(2)\tThe Respondent shall pay the Applicant’s further costs.\r\n"
+        )
+        self.assertEqual(
+            self.outcome(text),
+            "The Respondent shall reimburse the Applicant his Tribunal fees totalling £330.")
+
+    def test_a_short_first_line_of_a_wrapped_paragraph_is_not_a_heading(self):
+        text = (
+            "DECISION\n\n"
+            "The Respondent is ordered to pay to the Applicant\n"
+            "the sum of £2,400 within 28 days.\n"
+        )
+        self.assertEqual(
+            self.outcome(text),
+            "The Respondent is ordered to pay to the Applicant the sum of £2,400 within 28 days.")
+
+    def test_keeps_findings_that_do_not_name_the_tribunal(self):
+        for finding in (
+            "The insurance costs incurred by the Respondent are recoverable from the Applicants.",
+            "The Respondents’ contributions towards the annual management fee are reduced by 60%.",
+            "Example Properties Limited is substituted as Respondent in place of Example Services Limited.",
+            "The Final Notices issued by the Respondent to each of the Applicants are cancelled.",
+            "The Respondent shall remove the fence erected on the Applicant’s pitch.",
+            "By consent, the cases are stayed until 14th December 2021.",
+        ):
+            with self.subTest(finding=finding):
+                self.assertEqual(self.outcome("DECISION\n\n" + finding + "\n"), finding)
+
+    def test_wide_spacing_does_not_hide_a_finding(self):
+        # The length limit is on the sentence as published, after runs of
+        # spaces and tabs from a PDF table have been collapsed.
+        text = (
+            "The Applicant has been successful and the Tribunal orders that the Respondent"
+            + " \t" * 300 + "should pay the fees of £341.  Next."
+        )
+        self.assertEqual(
+            self.outcome(text),
+            "The tribunal orders that the Respondent should pay the fees of £341")
+
+    def test_an_address_number_does_not_end_the_paragraph(self):
+        text = (
+            "DECISION\n"
+            "16 We therefore confirm the Rent Officer’s determination that the fair rent for\n"
+            "162 Example Road, Maesteg is £64.00 pw.\n\n"
+            "DATED this 10th day of December 2013\n"
+        )
+        self.assertEqual(
+            self.outcome(text),
+            "We therefore confirm the Rent Officer’s determination that the fair rent for "
+            "162 Example Road, Maesteg is £64.00 pw.")
+
+    def test_keeps_a_finding_in_the_first_person(self):
+        text = "DECISION\n\nWe confirm the improvement notice.\n"
+        self.assertEqual(self.outcome(text), "We confirm the improvement notice.")
+
+    def test_the_reasons_are_not_the_outcome(self):
+        # Under "Determination" alone, or "Reasons for the decision", the
+        # first paragraph is usually where the reasoning starts.
+        for heading in ("Determination", "REASONS FOR THE DECISION"):
+            with self.subTest(heading=heading):
+                text = (
+                    heading + "\n\n"
+                    "Initially, the Tribunal had difficulty identifying what the Applicant "
+                    "was challenging and found the evidence unclear.\n"
+                )
+                self.assertIsNone(self.outcome(text))
+
+    def test_the_tribunals_determination_is_a_decision_heading(self):
+        text = (
+            "The Tribunal’s Determination\n\n"
+            "The premium payable for the new lease is £65,353.\n"
+        )
+        self.assertEqual(self.outcome(text), "The premium payable for the new lease is £65,353.")
+
+    def test_a_finding_far_into_a_paragraph_does_not_make_it_an_outcome(self):
+        text = (
+            "DECISION\n\n"
+            + "The Property is a mid terraced dwelling with three bedrooms. " * 4
+            + "The Tribunal found it to be in fair repair.\n"
+        )
+        self.assertIsNone(self.outcome(text))
+
+    def test_a_wrapped_first_line_without_a_verb_is_not_a_heading(self):
+        text = (
+            "Date of Decision 6 December 2018\n"
+            "DECISION\n"
+            "The Tribunal refuses dispensation from the consultation\n"
+            "requirements of S.20 Landlord and Tenant Act 1985.\n"
+            "1\n\n"
+            "1. This is an application for dispensation.\n"
+        )
+        self.assertEqual(
+            self.outcome(text),
+            "The Tribunal refuses dispensation from the consultation requirements of S.20 "
+            "Landlord and Tenant Act 1985.")
+
+    def test_keeps_a_finding_whose_verb_ends_a_long_sentence(self):
+        finding = (
+            "The appeal against the financial penalty notice issued on 17th March 2022 "
+            "against Example Co Ltd (“A1”) in relation to 25 Example Mansions, 1 Example "
+            "Road South, London E11 1ZZ (“the property”), a flat on the second floor of a "
+            "purpose-built block, is dismissed."
+        )
+        self.assertGreater(len(finding), 200)
+        text = (
+            "DECISION\n\n\n"
+            "Decision of the tribunal \n"
+            "(1)\t" + finding + " Example Co Ltd is ordered to pay £15,000.\n"
+            "(2)\tThe second appeal is allowed.\n"
+        )
+        self.assertEqual(self.outcome(text), finding)
+
+    def test_stops_at_the_remote_hearing_notice_after_a_finding(self):
+        text = (
+            "DECISION\n\n"
+            "The market rent as at 11 February 2022 is £1250 per month.\n"
+            "This has been a remote hearing which has been consented to by the parties.\n"
+        )
+        self.assertEqual(
+            self.outcome(text), "The market rent as at 11 February 2022 is £1250 per month.")
+
+    def test_a_paragraph_describing_the_application_is_not_an_outcome(self):
+        text = (
+            "DECISION\n\n"
+            "This is an application for the determination of a new pitch fee under the "
+            "Mobile Homes Act 1983.\n\n"
+            "The pitch is on a protected site.\n"
+        )
+        self.assertIsNone(self.outcome(text))
+
+    def test_a_paragraph_of_reasoning_under_a_decision_heading_is_not_an_outcome(self):
+        text = (
+            "DECISION\n\n"
+            "27. The Tribunal reaches its decision on the evidence adduced by the Applicant "
+            "and its own knowledge and experience.\n"
+        )
+        self.assertIsNone(self.outcome(text))
+
+    def test_a_cover_page_with_no_finding_gives_no_outcome(self):
+        text = (
+            "DECISION\n\n\n\n© CROWN COPYRIGHT 2020\n\n\n"
+            "Facts\n\n"
+            "On 3rd December 2019 I directed that the Respondent must prepare a Statement of Case.\n"
+        )
+        self.assertIsNone(self.outcome(text))
+
+    def test_a_quoted_statute_is_not_a_finding(self):
+        text = (
+            "Section 44 sets out the amount of the order:\n"
+            "(1) Where the First-tier Tribunal decides to make a rent repayment order under "
+            "section 43 in favour of a tenant, the amount is to be determined in accordance "
+            "with this section.\n\n"
+            "The Tribunal orders the Respondent to repay £2,400 to the Applicant.  Next."
+        )
+        self.assertEqual(
+            self.outcome(text),
+            "The tribunal orders the Respondent to repay £2,400 to the Applicant")
+
+    def test_a_condition_is_not_a_finding(self):
+        text = (
+            "If the Tribunal decides there is not a good reason, the application will be "
+            "struck out. The Applicant asks that the Tribunal determines a lower rent.  Next."
+        )
+        self.assertIsNone(self.outcome(text))
+
+    def test_rejects_what_is_not_a_finding(self):
+        for value in (
+            "© CROWN COPYRIGHT 2024",
+            "© Crown Copyright 2020 Reasons for decision",
+            "Summary of Decision",
+            "Decisions of the tribunal",
+            "The tribunal’s summary decision",
+            "Description of hearing",
+            "Covid-19 pandemic: description of hearing",
+            "The Application",
+            "Introduction",
+            "This is a formal order of the Tribunal which must be complied with by the parties.",
+            "This has been a remote determination on the papers which the parties are taken "
+            "to have consented to. All issues could be determined on paper.",
+            "Introduction This is an application for the determination of service charges.",
+            "The Applicant seeks an order for the appointment of a manager.",
+        ):
+            with self.subTest(value=value):
+                self.assertIsNone(E._truncate_outcome(value))
+
 
 class TestLegalActs(unittest.TestCase):
     def setUp(self):

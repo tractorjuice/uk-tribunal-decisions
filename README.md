@@ -129,6 +129,10 @@ them.
   decision. Where the PDF's text puts the labels and the names in separate
   columns there is no telling which name is which, so they are left blank
   rather than guessed.
+- `decision_outcome` is the first statement of what the tribunal decided:
+  usually the first paragraph under a "Decision" heading, cut to about 300
+  characters. It points to the finding and is not a summary of the whole
+  decision. A decision with no such statement has none.
 - `legal_acts_cited` only includes Acts whose year matches a real Act. OCR of
   scanned decisions corrupts years often enough that unrecognised ones are
   dropped rather than published — see `LEGAL_ACTS` in
