@@ -23,7 +23,7 @@ python3 scripts/full_dataset_store.py pull [--output FILE] [--force]
 python3 scripts/full_dataset_store.py push [--input FILE] [--allow-shrink]
 
 # England, in order
-python3 scripts/scrape_tribunal_decisions.py [--output FILE] [--batch-size N]
+python3 scripts/scrape_tribunal_decisions.py [--output FILE] [--batch-size N] [--allow-shrink]
 python3 scripts/enrich_tribunal_decisions.py [--input FILE] [--output FILE] [--concurrency N]
 python3 scripts/fetch_pdfs.py [--sample N] [--all]   # decisions whose text is only in a PDF
 python3 scripts/extract_structured_fields.py [--input FILE] [--output FILE]
@@ -41,6 +41,7 @@ python3 scripts/test_scrape_wales_decisions.py   # OCR tests need tesseract
 python3 scripts/test_enrich_tribunal_decisions.py
 python3 scripts/test_full_dataset_store.py
 python3 scripts/test_fetch_pdfs.py
+python3 scripts/test_scrape_tribunal_decisions.py
 python3 scripts/verify_data.py [--strict]
 ```
 
@@ -56,7 +57,10 @@ extractor (3).
    with an explicit `order` so the pagination windows are stable. Parses titles
    into address, case reference and region code. Writes
    `data/tribunal_decisions.json`. This is the *raw* index: it still contains
-   typo'd years and missing region codes, which stage 3 repairs.
+   typo'd years and missing region codes, which stage 3 repairs. It is written
+   only when the crawl is whole: as many distinct decisions as the API
+   reports, with that number unchanged from start to finish. Otherwise the
+   crawl is repeated, and after three tries the run stops.
 
 2. **Enricher** (`enrich_tribunal_decisions.py`) — GOV.UK Content API over a
    thread pool, adding `full_text`, attachments and PDF URLs. Workers are pure:
@@ -105,7 +109,13 @@ These all caused real, published defects.
 
 - **Replacing a scraped dataset instead of merging destroys data.** A crawl is
   partial for ordinary reasons. `scrape_wales_decisions.py` merges on `url` and
-  refuses to shrink the dataset without `--allow-shrink`.
+  refuses to shrink the dataset without `--allow-shrink`. The England index is
+  the exception, on purpose: it is replaced, never merged, because it is the
+  record of what GOV.UK lists today and a decision's absence from it is what
+  starts the withdrawal check. That makes a short crawl dangerous in a
+  different way, so the scraper refuses to write one. It used to stop at an
+  empty batch and write what it had. The merge that protects enriched text
+  happens in the enricher.
 - **Stage 3 must follow stage 2.** `ENRICHMENT_FIELDS` and `REPAIRED_FIELDS` in
   the enricher carry repaired values forward; only stage 3 recomputes them.
 - **One Act name nests inside another.** "Leasehold Reform Act" inside

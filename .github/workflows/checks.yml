@@ -56,5 +56,9 @@ jobs:
         # be given the text of another.
         run: python3 scripts/test_fetch_pdfs.py
 
+      - name: Index scraper unit tests
+        # A crawl that stopped early was written over the index as if whole.
+        run: python3 scripts/test_scrape_tribunal_decisions.py
+
       - name: Validate published data
         run: python3 scripts/verify_data.py

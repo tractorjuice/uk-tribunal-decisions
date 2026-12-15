@@ -40,6 +40,7 @@ scripts/
   test_enrich_tribunal_decisions.py  Unit tests for the England enricher
   test_full_dataset_store.py       Unit tests for storing the full dataset
   test_fetch_pdfs.py               Unit tests for the England PDF fetcher
+  test_scrape_tribunal_decisions.py  Unit tests for the England index scraper
 ```
 
 ## Running the pipeline
@@ -126,7 +127,9 @@ them.
   publishes only a month and year, so the day in those dates is a placeholder.
 - `data/tribunal_decisions.json` is the raw scrape, before repair. It still
   contains typo'd years and missing region codes. The corrected data is in
-  `tribunal_decisions_full.json` and everything built from it.
+  `tribunal_decisions_full.json` and everything built from it. It lists what
+  GOV.UK lists at the time of the crawl and nothing else, and is only written
+  when the crawl returned every decision the API reported.
 - `applicant` and `respondent` are read from the header at the top of each
   decision. Where the PDF's text puts the labels and the names in separate
   columns there is no telling which name is which, so they are left blank
