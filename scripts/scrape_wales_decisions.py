@@ -86,6 +86,15 @@ WITHDRAWN_STATUS_CODES = {403, 404, 410}
 # More withdrawals than this in one run is likelier to be a fault at the source
 # or in this code than a real clear-out.
 MAX_WITHDRAWN = 50
+
+# A decision with text was never looked at again, so a PDF the tribunal had
+# replaced, with a correction or a redaction, never arrived here. Each run now
+# reads again the detail pages checked longest ago. 100 a run takes under a
+# minute and gets round every decision in about nine weeks.
+RECHECK_PER_RUN = 100
+# Carried by a record only during a run, while its PDF is being replaced.
+REPLACES_PDF = "_replaces_pdf"        # the PDF its text was read from
+TEXT_SUPERSEDED = "_text_superseded"  # the new PDF was fetched: the old text is over
 DETAIL_DELAY = 0.5  # seconds between detail/PDF requests
 
 # --- Regex patterns ---
@@ -392,18 +401,37 @@ def build_decision_record(list_entry, detail_metadata, pdf_path):
     return record
 
 
-def scrape_detail_pages(list_entries, session, existing_index, delay):
-    """Phase 2: Fetch detail pages for each decision."""
+def pick_for_recheck(existing_records, listed_urls, limit):
+    """The listed decisions with text whose detail page was read longest ago.
+
+    One never read again since its text was fetched goes before any that has.
+    """
+    held = [r for r in existing_records if r.get("full_text") and r.get("url") in listed_urls]
+    held.sort(key=lambda r: r.get("source_checked", ""))
+    return {r["url"] for r in held[:max(limit, 0)]}
+
+
+def scrape_detail_pages(list_entries, session, existing_index, delay, recheck=()):
+    """Phase 2: Fetch detail pages for each decision.
+
+    A decision that already has text is reused as it is, unless its address is
+    in `recheck`. Then its page is read again: if it links the same PDF the
+    text is kept, and if it links another the record is marked REPLACES_PDF
+    for the PDF phase to read the new one.
+    """
     print(f"\nPhase 2: Scraping {len(list_entries)} detail pages...")
     records = []
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     for i, entry in enumerate(list_entries):
         case_ref = entry["case_reference"]
         entry_url = BASE_URL + entry["slug"]
+        previous = existing_index.get(entry_url)
+        again = bool(previous) and entry_url in recheck
 
         # Skip if already enriched
-        if entry_url in existing_index and existing_index[entry_url].get("full_text"):
-            records.append(existing_index[entry_url])
+        if previous and previous.get("full_text") and not again:
+            records.append(previous)
             if (i + 1) % 50 == 0:
                 print(f"  [{i+1}/{len(list_entries)}] Skipped (already enriched)")
             continue
@@ -412,6 +440,11 @@ def scrape_detail_pages(list_entries, session, existing_index, delay):
         html = fetch_page(url, session, delay=delay if i > 0 else 0)
 
         if html is None:
+            if again:
+                # Nothing was learned. Keep what is held, without recording a
+                # check, so the next run looks again.
+                records.append(previous)
+                continue
             # Build record without detail page data
             record = build_decision_record(entry, {}, None)
             records.append(record)
@@ -420,6 +453,14 @@ def scrape_detail_pages(list_entries, session, existing_index, delay):
 
         detail_metadata, pdf_path = parse_detail_page(html)
         record = build_decision_record(entry, detail_metadata, pdf_path)
+        record["source_checked"] = today
+        if again:
+            if record.get("pdf_url") == previous.get("pdf_url"):
+                record["full_text"] = previous["full_text"]
+                if previous.get("text_source"):
+                    record["text_source"] = previous["text_source"]
+            else:
+                record[REPLACES_PDF] = previous.get("pdf_url", "")
         records.append(record)
 
         if (i + 1) % 25 == 0:
@@ -767,7 +808,14 @@ def merge_records(existing_records, new_records):
         if not url:
             continue
         previous = merged.get(url)
-        if previous and previous.get("full_text") and not r.get("full_text"):
+        if REPLACES_PDF in r and previous:
+            # A checkpoint mid-run: whether its new PDF can be read is not yet
+            # known, so what is on disk stays as it is.
+            continue
+        superseded = r.get(TEXT_SUPERSEDED)
+        if superseded:
+            r = {k: v for k, v in r.items() if k != TEXT_SUPERSEDED}
+        if previous and previous.get("full_text") and not r.get("full_text") and not superseded:
             r = {**r, "full_text": previous["full_text"]}
             if previous.get("text_source"):
                 r["text_source"] = previous["text_source"]
@@ -806,11 +854,45 @@ def find_withdrawn(records, listed_urls, session, delay):
     return withdrawn, counts
 
 
+def settle_replaced_pdfs(records, existing_index, manifest_path):
+    """Decide each record whose detail page now links a different PDF.
+
+    Returns the addresses of the PDFs that have been replaced, to be forgotten.
+
+    - The new PDF was read: the record has its text, and the old PDF goes.
+    - The new PDF was fetched but is a scan nobody could read: the old text
+      goes all the same. The tribunal replaced the file, so what was read from
+      the old one is no longer the decision.
+    - The new PDF could not be fetched, or the page links none: the record
+      held is put back untouched, and the next run looks again. A page that
+      has lost its link may only have changed its layout.
+    """
+    pending = [i for i, r in enumerate(records) if REPLACES_PDF in r]
+    if not pending:
+        return []
+    fetched = set()
+    if os.path.exists(manifest_path):
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            fetched = {e.get("url") for e in json.load(f).get("pdfs", [])}
+
+    replaced = []
+    for i in pending:
+        record = records[i]
+        if record.get("full_text") or record.get("pdf_url") in fetched:
+            replaced.append(record.pop(REPLACES_PDF))
+            if not record.get("full_text"):
+                record[TEXT_SUPERSEDED] = True
+        else:
+            records[i] = existing_index[record["url"]]
+    return replaced
+
+
 def forget_pdfs(pdf_urls, manifest_path, pdf_dir):
-    """Take withdrawn decisions' PDFs out of the manifest and off the disk.
+    """Take withdrawn or replaced PDFs out of the manifest and off the disk.
 
     The manifest is committed and keeps each PDF's text, so a decision removed
-    from the dataset alone would still be published there.
+    from the dataset alone, or a PDF the tribunal has replaced, would still be
+    published there.
     """
     pdf_urls = set(filter(None, pdf_urls))
     if pdf_urls and os.path.exists(manifest_path):
@@ -892,6 +974,14 @@ def main():
         help="Stop without writing if the source reports more decisions than "
              f"this withdrawn in one run (default: {MAX_WITHDRAWN})",
     )
+    parser.add_argument(
+        "--recheck",
+        type=int,
+        default=RECHECK_PER_RUN,
+        help="Read again the detail pages of this many decisions that already "
+             "have text, those checked longest ago first, to catch a replaced "
+             f"PDF (default: {RECHECK_PER_RUN})",
+    )
     args = parser.parse_args()
 
     data_dir = os.path.join(SCRIPT_DIR, "..", "data")
@@ -943,13 +1033,20 @@ def main():
         list_entries = list_entries[:args.sample]
         print(f"\n  Sampling {args.sample} decisions for testing")
 
-    # Phase 2: Detail pages
-    records = scrape_detail_pages(list_entries, session, existing_index, detail_delay)
+    # Phase 2: Detail pages. A --sample run is a smoke test and re-checks nothing.
+    recheck = set() if args.sample else pick_for_recheck(existing_records, listed_urls,
+                                                         args.recheck)
+    records = scrape_detail_pages(list_entries, session, existing_index, detail_delay, recheck)
 
     # Phase 3: PDF download + text extraction
     if not args.skip_pdfs:
         process_pdfs(records, session, pdf_dir, manifest_path, args.output, detail_delay,
                      existing_records=existing_records)
+
+    replaced_pdfs = settle_replaced_pdfs(records, existing_index, manifest_path)
+    if replaced_pdfs:
+        print(f"\n  {len(replaced_pdfs)} decision(s) had their PDF replaced at source "
+              "and were read again")
 
     # Merge this run's records into whatever was already on disk.
     #
@@ -993,10 +1090,9 @@ def main():
         return 1
 
     save_decisions(merged, args.output)
-    if withdrawn:
-        still_used = {r.get("pdf_url") for r in merged}
-        forget_pdfs({r.get("pdf_url") for r in withdrawn} - still_used,
-                    manifest_path, pdf_dir)
+    still_used = {r.get("pdf_url") for r in merged}
+    forget_pdfs(({r.get("pdf_url") for r in withdrawn} | set(replaced_pdfs)) - still_used,
+                manifest_path, pdf_dir)
 
     elapsed = time.time() - start_time
     missing_text = sum(1 for r in merged if r.get("pdf_url") and not r.get("full_text"))

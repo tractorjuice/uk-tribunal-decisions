@@ -39,6 +39,8 @@ scripts/
   test_scrape_wales_decisions.py   Unit tests for the Wales scraper
   test_enrich_tribunal_decisions.py  Unit tests for the England enricher
   test_full_dataset_store.py       Unit tests for storing the full dataset
+  test_fetch_pdfs.py               Unit tests for the England PDF fetcher
+  test_scrape_tribunal_decisions.py  Unit tests for the England index scraper
 ```
 
 ## Running the pipeline
@@ -52,19 +54,18 @@ England, in order:
 ```bash
 python3 scripts/scrape_tribunal_decisions.py     # ~5 min
 python3 scripts/enrich_tribunal_decisions.py     # ~15 min, resumable
+python3 scripts/fetch_pdfs.py                    # a few PDFs; skips known scans
 python3 scripts/extract_structured_fields.py     # ~45 sec, no network
 ```
 
-Stage 3 must follow stage 2. Enrichment carries previously repaired fields
-forward, but only extraction recomputes them from the text.
+Field extraction must follow enrichment. Enrichment carries previously
+repaired fields forward, but only extraction recomputes them from the text.
 
-Optionally, for the decisions whose text is only in an attached PDF (downloads
-to a gitignored directory, several GB with `--all`):
-
-```bash
-python3 scripts/fetch_pdfs.py
-python3 scripts/extract_structured_fields.py     # re-run over the new text
-```
+`fetch_pdfs.py` reads the decisions whose text is only in an attached PDF,
+about twenty a year. It downloads to a gitignored directory and fetches only
+decisions that still have no text. A scanned PDF has no text to read and is
+recorded in `pdf_manifest.json`, so it is not downloaded again. `--all`
+downloads every PDF, which is several GB.
 
 Wales:
 
@@ -126,7 +127,9 @@ them.
   publishes only a month and year, so the day in those dates is a placeholder.
 - `data/tribunal_decisions.json` is the raw scrape, before repair. It still
   contains typo'd years and missing region codes. The corrected data is in
-  `tribunal_decisions_full.json` and everything built from it.
+  `tribunal_decisions_full.json` and everything built from it. It lists what
+  GOV.UK lists at the time of the crawl and nothing else, and is only written
+  when the crawl returned every decision the API reported.
 - `applicant` and `respondent` are read from the header at the top of each
   decision. Where the PDF's text puts the labels and the names in separate
   columns there is no telling which name is which, so they are left blank
@@ -135,6 +138,12 @@ them.
   usually the first paragraph under a "Decision" heading, cut to about 300
   characters. It points to the finding and is not a summary of the whole
   decision. A decision with no such statement has none.
+- A decision changed at its source is fetched again. For England the index
+  records when GOV.UK last changed each decision (`updated_at`), and a decision
+  is fetched again when that moves. The Wales site gives no such time, so each
+  refresh reads again the detail pages of the 100 decisions checked longest
+  ago, about nine weeks for all of them, and reads a PDF again when the page
+  links a different one.
 - A decision withdrawn at its source is removed here at the next refresh. A
   decision the source no longer lists is removed only once the source confirms
   it has gone, so a failed crawl removes nothing. See [PRIVACY.md](PRIVACY.md).

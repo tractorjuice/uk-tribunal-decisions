@@ -6,8 +6,13 @@ Outputs a JSON database file containing all decision metadata, suitable for
 reuse across projects. The GOV.UK search API provides structured data including
 case references, categories, decision dates, and links to full decisions.
 
+The index is written only if the crawl is complete: as many distinct decisions
+as the API reports, with that number the same before and after. A decision
+missing from the index is what the enricher asks GOV.UK about as possibly
+withdrawn, so a short index must not pass for a whole one.
+
 Usage:
-    python3 scrape_tribunal_decisions.py [--output FILE] [--batch-size N]
+    python3 scrape_tribunal_decisions.py [--output FILE] [--batch-size N] [--allow-shrink]
 """
 
 import argparse
@@ -27,6 +32,9 @@ FIELDS = [
     "description",
     "link",
     "public_timestamp",
+    # When GOV.UK last changed the decision. The enricher fetches a decision
+    # again when this moves; without it a correction never reached this mirror.
+    "updated_at",
     "tribunal_decision_category",
     "tribunal_decision_sub_category",
     "tribunal_decision_decision_date",
@@ -39,6 +47,19 @@ CASE_REF_SHAPE = re.compile(r"^[A-Z]{2,4}/\S+")
 DEFAULT_BATCH_SIZE = 500
 MAX_RETRIES = 3
 RETRY_DELAY = 5  # seconds
+
+# The index is crawled in windows while GOV.UK goes on publishing. A decision
+# added or removed mid-crawl moves every later window by one, so one decision
+# is read twice or not at all. That shows up in the counts, and the answer is
+# to crawl again.
+CRAWL_ATTEMPTS = 3
+# GOV.UK withdraws a decision or two in a busy month, and publishes far more.
+# An index this much smaller than the one on disk is a fault, not a clear-out.
+MAX_INDEX_SHRINK = 50
+
+
+class IncompleteCrawl(Exception):
+    """A crawl did not return the index whole."""
 
 
 def parse_title(title: str) -> dict:
@@ -120,28 +141,26 @@ def process_result(result: dict) -> dict:
         ),
         "decision_date": result.get("tribunal_decision_decision_date", ""),
         "published_at": result.get("public_timestamp", ""),
+        "updated_at": result.get("updated_at", ""),
         "url": BASE_URL + result.get("link", ""),
         "gov_uk_path": result.get("link", ""),
     }
 
 
-def scrape_all_decisions(batch_size: int = DEFAULT_BATCH_SIZE) -> dict:
-    """Scrape all tribunal decisions from the GOV.UK API."""
-    session = requests.Session()
-    session.headers.update(
-        {
-            "User-Agent": "GrantleyGardens-TribunalResearch/1.0 (legal research)",
-            "Accept": "application/json",
-        }
-    )
+def crawl_index(batch_size: int, session: requests.Session) -> list:
+    """One pass over the index. Raises IncompleteCrawl unless it is whole.
 
-    # First request to get total count
+    Whole means as many distinct decisions as the API reports, with that
+    number the same at the end as at the start. The crawl used to stop quietly
+    at an empty batch and hand back whatever it had.
+    """
     print("Fetching total count...")
-    initial = fetch_batch(0, 1, session)
-    total = initial.get("total", 0)
+    total = fetch_batch(0, 1, session).get("total", 0)
     print(f"Total decisions available: {total:,}")
+    if not total:
+        raise IncompleteCrawl("the API reports no decisions at all")
 
-    all_decisions = []
+    by_url = {}
     start = 0
 
     while start < total:
@@ -156,18 +175,55 @@ def scrape_all_decisions(batch_size: int = DEFAULT_BATCH_SIZE) -> dict:
         results = data.get("results", [])
 
         if not results:
-            print(f"  No results returned at start={start}, stopping.")
-            break
+            raise IncompleteCrawl(f"no results at start={start:,} of {total:,}")
 
         for result in results:
             decision = process_result(result)
-            all_decisions.append(decision)
+            by_url.setdefault(decision["url"], decision)
 
         start += batch_size
 
         # Be polite to the API
         if start < total:
             time.sleep(1)
+
+    total_after = fetch_batch(0, 1, session).get("total", 0)
+    if total_after != total:
+        raise IncompleteCrawl(
+            f"the index went from {total:,} to {total_after:,} decisions during the crawl"
+        )
+    if len(by_url) != total:
+        raise IncompleteCrawl(
+            f"{len(by_url):,} distinct decisions returned, {total:,} reported"
+        )
+    return list(by_url.values())
+
+
+def scrape_all_decisions(batch_size: int = DEFAULT_BATCH_SIZE) -> dict:
+    """Scrape all tribunal decisions from the GOV.UK API.
+
+    Stops the run if no complete crawl is had in CRAWL_ATTEMPTS tries.
+    """
+    session = requests.Session()
+    session.headers.update(
+        {
+            "User-Agent": "GrantleyGardens-TribunalResearch/1.0 (legal research)",
+            "Accept": "application/json",
+        }
+    )
+
+    for attempt in range(1, CRAWL_ATTEMPTS + 1):
+        try:
+            all_decisions = crawl_index(batch_size, session)
+            break
+        except IncompleteCrawl as problem:
+            print(f"  Crawl {attempt} of {CRAWL_ATTEMPTS} was incomplete: {problem}")
+            if attempt == CRAWL_ATTEMPTS:
+                raise SystemExit(
+                    f"No complete crawl of the index in {CRAWL_ATTEMPTS} attempts "
+                    f"({problem}). Nothing was written."
+                )
+            time.sleep(RETRY_DELAY * attempt)
 
     return {
         "metadata": {
@@ -240,6 +296,12 @@ def main():
         default=DEFAULT_BATCH_SIZE,
         help=f"Number of decisions per API request (default: {DEFAULT_BATCH_SIZE})",
     )
+    parser.add_argument(
+        "--allow-shrink",
+        action="store_true",
+        help=f"Write an index more than {MAX_INDEX_SHRINK} decisions smaller than "
+             "the one on disk (refused by default)",
+    )
     args = parser.parse_args()
 
     if args.output is None:
@@ -251,6 +313,18 @@ def main():
     print()
 
     db = scrape_all_decisions(batch_size=args.batch_size)
+
+    # A crawl can agree with the API and still be wrong, if the API is: a
+    # search index being rebuilt reports a small total and serves it faithfully.
+    if os.path.exists(args.output) and not args.allow_shrink:
+        with open(args.output, "r", encoding="utf-8") as f:
+            on_disk = len(json.load(f).get("decisions", []))
+        crawled = len(db["decisions"])
+        if crawled < on_disk - MAX_INDEX_SHRINK:
+            raise SystemExit(
+                f"The crawl returned {crawled:,} decisions and the index on disk has "
+                f"{on_disk:,}. Nothing was written. Pass --allow-shrink if the loss is real."
+            )
 
     print(f"\nWriting to {args.output}...")
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)

@@ -374,7 +374,7 @@ class TestWithdrawnDecisionsAreRemoved(unittest.TestCase):
             saved_pdf = data / "wales_pdfs" / wales.pdf_filename_from_url(SCAN_URL)
             saved_pdf.write_bytes(b"%PDF-1.4")
             argv = ["scrape_wales_decisions.py", "--output", str(output), "--skip-pdfs",
-                    *extra_args]
+                    "--recheck", "0", *extra_args]
             printed = io.StringIO()
             with mock.patch.object(sys, "argv", argv), \
                  mock.patch.object(wales, "SCRIPT_DIR", str(Path(tmp) / "scripts")), \
@@ -440,6 +440,154 @@ class TestWithdrawnDecisionsAreRemoved(unittest.TestCase):
         result = self.run_main(delisted_status=403)
         self.assertIn("1 withdrawn", result["printed"])
         self.assertNotIn("lvt-delisted", result["printed"])
+
+
+class PageSession:
+    """Stands in for the Wales site: serves detail pages and PDFs by address.
+    Any other address fails, as an unreachable page does."""
+
+    def __init__(self, pages=None, pdfs=None):
+        self.pages = pages or {}
+        self.pdfs = pdfs or {}
+        self.requests = []
+
+    def get(self, url, **kwargs):
+        self.requests.append(url)
+        if url in self.pages:
+            response = Response(b"")
+            response.text = self.pages[url]
+            response.encoding = "utf-8"
+            return response
+        if url in self.pdfs:
+            return Response(self.pdfs[url])
+        raise wales.requests.ConnectionError(f"cannot reach {url}")
+
+
+def detail_page(pdf_url):
+    path = pdf_url[len(wales.BASE_URL):]
+    return ('<div class="field--name-body"><p><strong>Property:</strong> 1 Example Road</p>'
+            '<p><strong>Case type:</strong> Service charges</p></div>'
+            f'<a href="{path}">Decision</a>')
+
+
+def text_pdf(lines):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "fixture.pdf"
+        make_text_pdf(path, lines)
+        return path.read_bytes()
+
+
+class TestDetailPagesAreCheckedAgain(unittest.TestCase):
+    """A decision with text was never looked at again, so a PDF the tribunal
+    replaced, with a correction or a redaction, never arrived here. Each run
+    now reads again the detail pages checked longest ago."""
+
+    URL = wales.BASE_URL + "/lvt-example"
+    OLD_PDF = wales.BASE_URL + "/sites/residentialproperty/files/2024-06/lvt-example.pdf"
+    NEW_PDF = wales.BASE_URL + "/sites/residentialproperty/files/2026-12/lvt-example_0.pdf"
+    ENTRY = {"slug": "/lvt-example", "case_reference": "LVT/0001/06/24", "type_id": 2,
+             "property_address": "1 Example Road"}
+    OLD_TEXT = "Mr A Tenant of 1 Example Road applied. The application is dismissed."
+    NEW_LINES = ["LEASEHOLD VALUATION TRIBUNAL", "Reference: LVT/0001/06/24",
+                 "The Applicant applied for a determination of the service charge.",
+                 "The application is dismissed and no order is made as to costs."]
+
+    def held(self, **fields):
+        return {"url": self.URL, "case_reference": "LVT/0001/06/24", "pdf_url": self.OLD_PDF,
+                "full_text": self.OLD_TEXT, "text_source": "pdf", **fields}
+
+    def run_main(self, session, existing=None, entries=None, args=()):
+        existing = existing if existing is not None else [self.held()]
+        entries = entries if entries is not None else [dict(self.ENTRY)]
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            (data / "wales_pdfs").mkdir(parents=True)
+            (Path(tmp) / "scripts").mkdir()
+            output = data / "wales_tribunal_decisions.json"
+            output.write_text(json.dumps({"metadata": {}, "decisions": existing}))
+            manifest = data / "wales_pdf_manifest.json"
+            manifest.write_text(json.dumps({"metadata": {}, "pdfs": [
+                {"url": self.OLD_PDF, "text": self.OLD_TEXT, "text_source": "pdf"}]}))
+            argv = ["scrape_wales_decisions.py", "--delay", "0", *args]
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(wales, "SCRIPT_DIR", str(Path(tmp) / "scripts")), \
+                 mock.patch.object(wales, "create_session", return_value=session), \
+                 mock.patch.object(wales, "scrape_list_pages",
+                                   side_effect=lambda session, delay, unread=None: entries), \
+                 mock.patch.object(wales, "find_tesseract", return_value=None), \
+                 mock.patch.object(wales.time, "sleep"), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                wales.main()
+            decisions = json.loads(output.read_text())["decisions"]
+            return decisions, [e["url"] for e in json.loads(manifest.read_text())["pdfs"]]
+
+    def test_a_replaced_pdf_is_read_and_its_text_replaces_the_old(self):
+        session = PageSession({self.URL: detail_page(self.NEW_PDF)},
+                              {self.NEW_PDF: text_pdf(self.NEW_LINES)})
+        (decision,), manifest = self.run_main(session)
+        self.assertEqual(decision["pdf_url"], self.NEW_PDF)
+        self.assertIn("The Applicant applied", decision["full_text"])
+        self.assertNotIn("Mr A Tenant", decision["full_text"])
+        self.assertEqual(manifest, [self.NEW_PDF])  # the old text is out of the manifest too
+
+    def test_a_decision_whose_pdf_is_the_same_keeps_its_text(self):
+        session = PageSession({self.URL: detail_page(self.OLD_PDF)})
+        (decision,), manifest = self.run_main(session)
+        self.assertEqual(decision["full_text"], self.OLD_TEXT)
+        self.assertEqual(decision["text_source"], "pdf")
+        self.assertEqual(session.requests, [self.URL])  # the PDF is not downloaded again
+        self.assertEqual(manifest, [self.OLD_PDF])
+
+    def test_a_check_is_recorded_so_others_get_their_turn(self):
+        session = PageSession({self.URL: detail_page(self.OLD_PDF)})
+        (decision,), _ = self.run_main(session)
+        self.assertRegex(decision["source_checked"], r"^\d{4}-\d{2}-\d{2}$")
+
+    def test_a_detail_page_that_cannot_be_read_changes_nothing(self):
+        (decision,), manifest = self.run_main(PageSession())
+        self.assertEqual(decision, self.held())
+        self.assertEqual(manifest, [self.OLD_PDF])
+
+    def test_a_replacement_that_cannot_be_downloaded_leaves_the_record_for_next_time(self):
+        session = PageSession({self.URL: detail_page(self.NEW_PDF)})  # the PDF itself fails
+        (decision,), manifest = self.run_main(session)
+        self.assertEqual(decision, self.held())  # unchecked, so the next run tries again
+        self.assertEqual(manifest, [self.OLD_PDF])
+
+    def test_a_replacement_that_is_a_scan_still_ends_the_old_text(self):
+        # The tribunal has replaced the file. What was read from the old one
+        # is no longer the decision, whether or not the new one can be read.
+        with tempfile.TemporaryDirectory() as tmp:
+            make_scan_pdf(Path(tmp) / "scan.pdf")
+            scan = (Path(tmp) / "scan.pdf").read_bytes()
+        session = PageSession({self.URL: detail_page(self.NEW_PDF)}, {self.NEW_PDF: scan})
+        (decision,), manifest = self.run_main(session)
+        self.assertEqual(decision["pdf_url"], self.NEW_PDF)
+        self.assertFalse(decision.get("full_text"))
+        self.assertEqual(manifest, [self.NEW_PDF])
+
+    def test_the_decisions_checked_longest_ago_go_first(self):
+        urls = [f"{wales.BASE_URL}/lvt-example-{n}" for n in range(3)]
+        checked = ["2026-12-01", "2026-10-01", "2026-11-01"]
+        existing = [self.held(url=url, source_checked=when) for url, when in zip(urls, checked)]
+        entries = [dict(self.ENTRY, slug=url[len(wales.BASE_URL):]) for url in urls]
+        session = PageSession({url: detail_page(self.OLD_PDF) for url in urls})
+        self.run_main(session, existing, entries, args=["--recheck", "1"])
+        self.assertEqual(session.requests, [urls[1]])
+
+    def test_a_decision_never_checked_goes_before_any_that_has_been(self):
+        urls = [f"{wales.BASE_URL}/lvt-example-{n}" for n in range(2)]
+        existing = [self.held(url=urls[0], source_checked="2026-10-01"), self.held(url=urls[1])]
+        entries = [dict(self.ENTRY, slug=url[len(wales.BASE_URL):]) for url in urls]
+        session = PageSession({url: detail_page(self.OLD_PDF) for url in urls})
+        self.run_main(session, existing, entries, args=["--recheck", "1"])
+        self.assertEqual(session.requests, [urls[1]])
+
+    def test_a_sample_run_checks_nothing_again(self):
+        session = PageSession({self.URL: detail_page(self.NEW_PDF)})
+        (decision,), _ = self.run_main(session, args=["--sample", "1"])
+        self.assertEqual(session.requests, [])
+        self.assertEqual(decision, self.held())
 
 
 if __name__ == "__main__":

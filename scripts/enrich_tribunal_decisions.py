@@ -75,6 +75,11 @@ ENRICHMENT_FIELDS = {
     "_enrichment_error",
 }
 
+# Set on a record whose source has changed since its text was fetched, and
+# cleared when a fetch succeeds. It is saved with the record, so a fetch that
+# fails, or is held back by --max-refresh, is tried again at the next run.
+REFRESH_FLAG = "_refresh_from_source"
+
 # Fields the raw index also carries, but which extract_structured_fields.py
 # repairs afterwards: it fixes typo'd years (3034 -> 2034), backfills region
 # codes from the case reference, and recovers missing references from the text.
@@ -119,8 +124,22 @@ def merge_latest_index(input_db: dict, existing_db: dict) -> tuple[dict, int, in
             for field in ENRICHMENT_FIELDS:
                 if field in existing:
                     merged[field] = existing[field]
+            # `updated_at` is when GOV.UK last changed the decision. A record
+            # with text used never to be fetched again, so a correction or a
+            # redaction made after the first fetch never arrived. A record
+            # fetched before the index carried the time counts as changed:
+            # nothing says its text is current.
+            changed = bool(decision.get("updated_at")) and (
+                existing.get("updated_at") != decision["updated_at"])
+            if changed or existing.get(REFRESH_FLAG):
+                merged[REFRESH_FLAG] = True
+            # A repaired value used to win for good, so a date or reference
+            # corrected by GOV.UK never replaced the one first seen. When the
+            # source has changed, a value the index gives stands, and stage 3
+            # repairs it afresh. Where the index gives none, the value held is
+            # kept: it may be one stage 3 recovered and cannot recover again.
             for field in REPAIRED_FIELDS:
-                if existing.get(field):
+                if existing.get(field) and not (changed and decision.get(field)):
                     merged[field] = existing[field]
             merged_decisions.append(merged)
             reused += 1
@@ -345,6 +364,49 @@ def process_decision(path: str, session: requests.Session) -> dict:
     return fields
 
 
+def apply_refresh(decision: dict, fetched: dict | None) -> str:
+    """Bring a record that already has text up to date with a fresh answer.
+
+    `fetched` is what process_decision() returned, or None if the fetch failed.
+    Returns what happened, for the run's summary.
+
+    - A failed fetch changes nothing and leaves the mark, so it is tried again.
+    - Text in the answer replaces the text held.
+    - No text in the answer is normal for a decision published only as a PDF.
+      Its text was read from the PDF and is kept while the PDF is the same.
+      If the attachments have changed, the text held came from a file that
+      has been replaced: it is dropped, and fetch_pdfs.py reads the new one.
+    """
+    if fetched is None:
+        return "failed"
+
+    new_text = fetched.get("full_text") or ""
+    new_pdfs = fetched.get("pdf_urls") or []
+    replaced = sorted(decision.get("pdf_urls") or []) != sorted(new_pdfs)
+
+    decision["attachments"] = fetched.get("attachments") or []
+    decision["pdf_urls"] = new_pdfs
+    if fetched.get("content_id"):
+        decision["content_id"] = fetched["content_id"]
+    decision.pop(REFRESH_FLAG, None)
+    decision.pop("_enrichment_error", None)
+
+    if new_text:
+        outcome = "unchanged" if new_text == decision.get("full_text") else "text changed"
+        decision["full_text"] = new_text
+        decision.pop("text_source", None)
+        if fetched.get("application_type"):
+            decision["application_type"] = fetched["application_type"]
+        else:
+            decision.pop("application_type", None)
+        return outcome
+    if replaced:
+        decision["full_text"] = ""
+        decision.pop("text_source", None)
+        return "attachment replaced"
+    return "unchanged"
+
+
 def save_progress(db: dict, output_path: str):
     """Save current state to disk."""
     with save_lock:
@@ -380,6 +442,14 @@ def main():
         default=MAX_WITHDRAWN,
         help="Stop without saving if GOV.UK reports more decisions than this "
              f"withdrawn in one run (default: {MAX_WITHDRAWN})",
+    )
+    parser.add_argument(
+        "--max-refresh",
+        type=int,
+        default=None,
+        help="Fetch again at most this many decisions that GOV.UK has changed "
+             "since their text was fetched; the rest wait for the next run "
+             "(default: no limit)",
     )
     args = parser.parse_args()
 
@@ -420,11 +490,28 @@ def main():
     decisions = db["decisions"]
     total = len(decisions)
 
-    # Count already enriched
+    # What to fetch: every decision with no text, and those GOV.UK has changed
+    # since their text was fetched, up to --max-refresh of them.
+    queue = []
+    to_refresh = held_back = 0
+    for idx, decision in enumerate(decisions):
+        if not decision.get("gov_uk_path", ""):
+            continue
+        if not decision.get("full_text"):
+            queue.append(idx)
+        elif decision.get(REFRESH_FLAG):
+            if args.max_refresh is None or to_refresh < args.max_refresh:
+                queue.append(idx)
+                to_refresh += 1
+            else:
+                held_back += 1
+
     already_done = sum(1 for d in decisions if d.get("full_text"))
-    remaining = total - already_done
+    remaining = len(queue)
     print(f"Total decisions: {total:,}")
     print(f"Already enriched: {already_done:,}")
+    print(f"Changed at source, to fetch again: {to_refresh:,}"
+          + (f" ({held_back:,} more left for a later run)" if held_back else ""))
     print(f"Remaining: {remaining:,}")
     print(f"Concurrency: {args.concurrency} threads")
     print(f"Output: {args.output}")
@@ -441,18 +528,14 @@ def main():
 
     start_time = time.time()
     batch_count = 0
+    refreshed = Counter()
 
     interrupted = False
     executor = ThreadPoolExecutor(max_workers=args.concurrency)
     try:
         futures = {}
-        for idx, decision in enumerate(decisions):
-            if decision.get("full_text"):
-                continue
-            path = decision.get("gov_uk_path", "")
-            if not path:
-                continue
-            future = executor.submit(process_decision, path, session)
+        for idx in queue:
+            future = executor.submit(process_decision, decisions[idx]["gov_uk_path"], session)
             futures[future] = idx
 
         for future in as_completed(futures):
@@ -462,7 +545,15 @@ def main():
             try:
                 fields = future.result()
                 status = fields.pop("_status", "fetched")
-                decisions[idx].update(fields)
+                if decisions[idx].get(REFRESH_FLAG) and decisions[idx].get("full_text"):
+                    # It has text already. An answer replaces it; a failure
+                    # must not, and must not mark it as an error either.
+                    outcome = apply_refresh(decisions[idx], fields if status == "fetched" else None)
+                    refreshed[outcome] += 1
+                else:
+                    decisions[idx].update(fields)
+                    if status == "fetched":
+                        decisions[idx].pop(REFRESH_FLAG, None)
                 stats["fetched" if status == "fetched" else "errors"] += 1
             except Exception as e:
                 print(f"  Exception processing decision {idx}: {e}")
@@ -524,6 +615,12 @@ def main():
     print(f"Fetched: {stats['fetched']:,}")
     print(f"Errors: {stats['errors']:,}")
     print(f"Skipped (already done): {stats['skipped']:,}")
+    if refreshed:
+        print(f"Fetched again because GOV.UK had changed them: {sum(refreshed.values()):,} "
+              f"({refreshed['text changed']:,} with different text, "
+              f"{refreshed['attachment replaced']:,} with a replaced attachment, "
+              f"{refreshed['unchanged']:,} the same, "
+              f"{refreshed['failed']:,} failed and left for the next run)")
     print(f"Time: {elapsed/60:.1f} minutes")
     print(f"File size: {file_size:.1f} MB")
     print(f"Output: {args.output}")

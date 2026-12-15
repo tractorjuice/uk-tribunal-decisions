@@ -49,6 +49,16 @@ jobs:
       - name: Enrich with full text
         run: python3 scripts/enrich_tribunal_decisions.py
 
+      - name: Read decisions published only as PDFs
+        # About twenty decisions a year have no text in the Content API, only an
+        # attached PDF. Without this step they had no text, and so were missing
+        # from search, until someone ran the fetcher by hand. Enrichment finds
+        # the attachments, so this follows it; field extraction reads the text,
+        # so this comes before it. The work is bounded: only decisions still
+        # without text are fetched, and a scan already in the manifest is not
+        # downloaded again.
+        run: python3 scripts/fetch_pdfs.py
+
       - name: Extract structured fields
         # Must run after enrichment: enrichment carries repaired fields forward,
         # but only this stage recomputes them from the text.

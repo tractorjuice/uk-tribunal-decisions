@@ -200,10 +200,11 @@ class TestDropWithdrawn(unittest.TestCase):
         self.assertNotIn("example-road", printed)
 
 
-class TestEnrichmentRun(unittest.TestCase):
-    """The whole run, with the network replaced."""
+class EnrichmentRun:
+    """Runs main() with the network replaced."""
 
-    def run_main(self, index, enriched, statuses):
+    def run_main(self, index, enriched, statuses=None, fetched=None, args=()):
+        statuses = statuses or {}
         with tempfile.TemporaryDirectory() as tmp:
             index_path = os.path.join(tmp, "index.json")
             output_path = os.path.join(tmp, "full.json")
@@ -211,17 +212,20 @@ class TestEnrichmentRun(unittest.TestCase):
                 json.dump(index, f)
             with open(output_path, "w", encoding="utf-8") as f:
                 json.dump(enriched, f)
-            argv = ["enrich", "--input", index_path, "--output", output_path]
-            fetched = {"_status": "fetched", "full_text": "The appeal is allowed.",
-                       "attachments": [], "pdf_urls": [], "content_id": "x"}
+            argv = ["enrich", "--input", index_path, "--output", output_path, *args]
+            fetched = fetched or {"_status": "fetched", "full_text": "The appeal is allowed.",
+                                  "attachments": [], "pdf_urls": [], "content_id": "x"}
+            self.fetches = mock.Mock(side_effect=lambda path, session: dict(fetched))
             with mock.patch.object(sys, "argv", argv), \
                  mock.patch.object(enrich, "source_status",
                                    side_effect=lambda path, session: statuses[path]), \
-                 mock.patch.object(enrich, "process_decision", return_value=dict(fetched)), \
+                 mock.patch.object(enrich, "process_decision", self.fetches), \
                  contextlib.redirect_stdout(io.StringIO()):
                 code = enrich.main()
             with open(output_path, encoding="utf-8") as f:
                 return code, json.load(f)
+
+class TestEnrichmentRun(EnrichmentRun, unittest.TestCase):
 
     def test_a_withdrawn_decision_leaves_the_saved_dataset(self):
         index = database({"gov_uk_path": LISTED, "url": "https://www.gov.uk" + LISTED},
@@ -245,6 +249,186 @@ class TestEnrichmentRun(unittest.TestCase):
         enriched = database(record(LISTED), record(DELISTED))
         _, saved = self.run_main(index, enriched, {DELISTED: enrich.UNKNOWN})
         self.assertIn(DELISTED, [d["gov_uk_path"] for d in saved["decisions"]])
+
+
+def listed(path, updated_at=None, **fields):
+    """An index entry, as the scraper writes it."""
+    entry = {"gov_uk_path": path, "url": "https://www.gov.uk" + path, **fields}
+    if updated_at:
+        entry["updated_at"] = updated_at
+    return entry
+
+
+MONDAY = "2026-12-07T10:00:00.000+00:00"
+FRIDAY = "2026-12-11T16:30:00.000+00:00"
+
+
+class TestChangedDecisionsAreMarked(unittest.TestCase):
+    """A decision with text was never fetched again, so a correction or a
+    redaction made by the tribunal after the first fetch never arrived here.
+    The index now records when GOV.UK last changed each decision, and the
+    merge marks the ones where that has moved."""
+
+    def merge(self, index_entry, enriched_record):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            db, _, _ = enrich.merge_latest_index(database(index_entry),
+                                                 database(enriched_record))
+        return db["decisions"][0]
+
+    def test_a_decision_changed_at_source_is_marked(self):
+        merged = self.merge(listed(LISTED, FRIDAY), record(LISTED, updated_at=MONDAY))
+        self.assertTrue(merged.get(enrich.REFRESH_FLAG))
+        self.assertEqual(merged["updated_at"], FRIDAY)
+
+    def test_an_unchanged_decision_is_not_marked(self):
+        merged = self.merge(listed(LISTED, MONDAY), record(LISTED, updated_at=MONDAY))
+        self.assertNotIn(enrich.REFRESH_FLAG, merged)
+
+    def test_a_decision_never_compared_before_is_marked(self):
+        # Fetched before the index recorded the time: nothing says it is current.
+        merged = self.merge(listed(LISTED, FRIDAY), record(LISTED))
+        self.assertTrue(merged.get(enrich.REFRESH_FLAG))
+
+    def test_an_index_without_the_time_marks_nothing(self):
+        merged = self.merge(listed(LISTED), record(LISTED, updated_at=MONDAY))
+        self.assertNotIn(enrich.REFRESH_FLAG, merged)
+
+    def test_a_mark_stays_until_the_refresh_succeeds(self):
+        # The earlier run stored the new time and then failed to fetch.
+        merged = self.merge(listed(LISTED, FRIDAY),
+                            record(LISTED, updated_at=FRIDAY, _refresh_from_source=True))
+        self.assertTrue(merged.get(enrich.REFRESH_FLAG))
+
+    def test_a_changed_decision_takes_its_date_from_the_index_again(self):
+        # A repaired value was carried forward for good, so a date GOV.UK
+        # corrected never replaced the one first seen. Stage 3 repairs it anew.
+        merged = self.merge(listed(LISTED, FRIDAY, decision_date="2025-03-04"),
+                            record(LISTED, updated_at=MONDAY, decision_date="2024-03-04"))
+        self.assertEqual(merged["decision_date"], "2025-03-04")
+
+    def test_a_changed_decision_keeps_a_reference_the_index_does_not_give(self):
+        # The title did not parse, so the index has no reference. Taking that
+        # emptiness lost 24 references in a trial against the live data.
+        merged = self.merge(listed(LISTED, FRIDAY, case_reference=""),
+                            record(LISTED, updated_at=MONDAY, case_reference="LC-2023-000710"))
+        self.assertEqual(merged["case_reference"], "LC-2023-000710")
+
+    def test_an_unchanged_decision_keeps_its_repaired_date(self):
+        merged = self.merge(listed(LISTED, MONDAY, decision_date="3034-03-04"),
+                            record(LISTED, updated_at=MONDAY, decision_date="2034-03-04"))
+        self.assertEqual(merged["decision_date"], "2034-03-04")
+
+
+class TestApplyRefresh(unittest.TestCase):
+    """What a fresh answer from GOV.UK does to a record that already has text."""
+
+    OLD_PDF = "https://assets.publishing.service.gov.uk/media/aaaaaaaaaaaaaaaaaaaaaaaa/Decision.pdf"
+    NEW_PDF = "https://assets.publishing.service.gov.uk/media/bbbbbbbbbbbbbbbbbbbbbbbb/Decision.pdf"
+
+    def marked(self, **fields):
+        return record(LISTED, _refresh_from_source=True, **fields)
+
+    def answer(self, text="", pdfs=()):
+        return {"full_text": text, "content_id": "x", "pdf_urls": list(pdfs),
+                "attachments": [{"url": url, "title": "Decision"} for url in pdfs]}
+
+    def test_newer_text_replaces_the_old(self):
+        decision = self.marked(full_text="Mr A Tenant of 1 Example Road applied.")
+        outcome = enrich.apply_refresh(decision, self.answer("The applicant applied."))
+        self.assertEqual(decision["full_text"], "The applicant applied.")
+        self.assertNotIn(enrich.REFRESH_FLAG, decision)
+        self.assertEqual(outcome, "text changed")
+
+    def test_the_same_text_is_reported_as_unchanged(self):
+        decision = self.marked(full_text="The appeal is allowed.")
+        outcome = enrich.apply_refresh(decision, self.answer("The appeal is allowed."))
+        self.assertEqual(outcome, "unchanged")
+        self.assertNotIn(enrich.REFRESH_FLAG, decision)
+
+    def test_a_failed_fetch_keeps_the_text_and_the_mark(self):
+        decision = self.marked(full_text="The appeal is allowed.")
+        outcome = enrich.apply_refresh(decision, None)
+        self.assertEqual(decision["full_text"], "The appeal is allowed.")
+        self.assertTrue(decision[enrich.REFRESH_FLAG])
+        self.assertEqual(outcome, "failed")
+
+    def test_text_read_from_a_pdf_is_kept_while_the_pdf_is_the_same(self):
+        # GOV.UK holds no text for these: the answer is empty every time.
+        decision = self.marked(full_text="Read from the PDF.", text_source="pdf",
+                               pdf_urls=[self.OLD_PDF])
+        outcome = enrich.apply_refresh(decision, self.answer(pdfs=[self.OLD_PDF]))
+        self.assertEqual(decision["full_text"], "Read from the PDF.")
+        self.assertEqual(decision["text_source"], "pdf")
+        self.assertEqual(outcome, "unchanged")
+
+    def test_a_replaced_pdf_has_its_old_text_dropped_to_be_read_again(self):
+        decision = self.marked(full_text="Read from the old PDF.", text_source="pdf",
+                               pdf_urls=[self.OLD_PDF])
+        outcome = enrich.apply_refresh(decision, self.answer(pdfs=[self.NEW_PDF]))
+        self.assertFalse(decision["full_text"])
+        self.assertNotIn("text_source", decision)
+        self.assertEqual(decision["pdf_urls"], [self.NEW_PDF])
+        self.assertEqual(outcome, "attachment replaced")
+
+    def test_text_gov_uk_now_holds_replaces_text_read_from_a_pdf(self):
+        decision = self.marked(full_text="Read from the PDF.", text_source="pdf",
+                               pdf_urls=[self.OLD_PDF])
+        enrich.apply_refresh(decision, self.answer("Text held by GOV.UK.", [self.OLD_PDF]))
+        self.assertEqual(decision["full_text"], "Text held by GOV.UK.")
+        self.assertNotIn("text_source", decision)
+
+    def test_the_attachment_list_follows_the_source(self):
+        decision = self.marked(pdf_urls=[self.OLD_PDF], attachments=[{"url": self.OLD_PDF}])
+        enrich.apply_refresh(decision, self.answer("The appeal is allowed.", [self.NEW_PDF]))
+        self.assertEqual(decision["pdf_urls"], [self.NEW_PDF])
+        self.assertEqual([a["url"] for a in decision["attachments"]], [self.NEW_PDF])
+
+
+class TestRefreshRun(EnrichmentRun, unittest.TestCase):
+    """The whole run, for decisions that already have text."""
+
+    NEWER = {"_status": "fetched", "full_text": "The applicant applied.",
+             "attachments": [], "pdf_urls": [], "content_id": "x"}
+
+    def test_a_changed_decision_is_fetched_again_and_its_text_replaced(self):
+        _, saved = self.run_main(database(listed(LISTED, FRIDAY)),
+                                 database(record(LISTED, updated_at=MONDAY)),
+                                 fetched=self.NEWER)
+        decision, = saved["decisions"]
+        self.assertEqual(decision["full_text"], "The applicant applied.")
+        self.assertEqual(decision["updated_at"], FRIDAY)
+        self.assertNotIn(enrich.REFRESH_FLAG, decision)
+
+    def test_an_unchanged_decision_is_not_fetched(self):
+        self.run_main(database(listed(LISTED, MONDAY)),
+                      database(record(LISTED, updated_at=MONDAY)))
+        self.fetches.assert_not_called()
+
+    def test_a_failed_refresh_keeps_the_text_and_is_tried_at_the_next_run(self):
+        failed = {"_status": "error", "_enrichment_error": True}
+        _, saved = self.run_main(database(listed(LISTED, FRIDAY)),
+                                 database(record(LISTED, updated_at=MONDAY)),
+                                 fetched=failed)
+        decision, = saved["decisions"]
+        self.assertEqual(decision["full_text"], "The application is dismissed.")
+        self.assertTrue(decision[enrich.REFRESH_FLAG])
+        self.assertNotIn("_enrichment_error", decision)
+
+    def test_a_limit_spreads_the_refresh_over_several_runs(self):
+        paths = [LISTED, DELISTED, OTHER]
+        _, saved = self.run_main(database(*[listed(p, FRIDAY) for p in paths]),
+                                 database(*[record(p, updated_at=MONDAY) for p in paths]),
+                                 fetched=self.NEWER, args=["--max-refresh", "1"])
+        self.assertEqual(self.fetches.call_count, 1)
+        self.assertEqual(sum(1 for d in saved["decisions"] if d.get(enrich.REFRESH_FLAG)), 2)
+
+    def test_a_limit_never_holds_back_a_decision_with_no_text(self):
+        _, saved = self.run_main(database(listed(LISTED, FRIDAY), listed(OTHER, FRIDAY)),
+                                 database(record(LISTED, updated_at=MONDAY)),
+                                 fetched=self.NEWER, args=["--max-refresh", "0"])
+        fetched_paths = [call.args[0] for call in self.fetches.call_args_list]
+        self.assertEqual(fetched_paths, [OTHER])
 
 
 if __name__ == "__main__":
