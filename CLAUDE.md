@@ -41,6 +41,8 @@ python3 scripts/build_site_data.py [--input FILE] [--skip-pages] [--skip-search-
 python3 scripts/test_extraction.py
 python3 scripts/test_build_site_data.py
 python3 scripts/test_scrape_wales_decisions.py   # OCR tests need tesseract
+python3 scripts/test_enrich_tribunal_decisions.py
+python3 scripts/test_full_dataset_store.py
 python3 scripts/verify_data.py [--strict]
 ```
 
@@ -61,7 +63,8 @@ python3 scripts/verify_data.py [--strict]
    they return field dicts and only the main thread mutates records, because
    mutating them while the main thread serialised the same structure could abort
    a save. Resumable, checkpointing every 100 records; Ctrl-C cancels queued
-   work and saves.
+   work and saves. A record that has left the index is kept unless the Content
+   API confirms GOV.UK has withdrawn it, and then it is removed.
 
 3. **Field extractor** (`extract_structured_fields.py`) — regex extraction from
    `full_text`, no network, ~45s. Also repairs `decision_date`, `region_code`
@@ -82,7 +85,9 @@ python3 scripts/verify_data.py [--strict]
    that has Tesseract, and every later refresh reuses that text. A scan already
    in the manifest is not downloaded again unless OCR can run on it. Every
    run extracts the fields again from each decision's stored text, as stage 3
-   does for England.
+   does for England. A decision that no list page links to is removed once its
+   own page confirms the tribunal has taken it down, along with its manifest
+   entry.
 
 6. **Site builder** (`build_site_data.py`) — writes `docs/data/decisions.json`,
    the sharded search index, hub pages, the sitemap, and the generated blocks in
@@ -127,6 +132,16 @@ These all caused real, published defects.
   read one at a time: furniture is passed over, any other heading ends the
   search, and a paragraph is kept only if it says something was decided. See
   `_outcome_candidates` and `TestDecisionOutcome`.
+- **A mark that nothing reads removes nothing.** Decisions that had left the
+  GOV.UK index were kept and marked `_retired_from_index`, so that a removal
+  could be reviewed. Nothing read the mark, the site published them all the
+  same, and 17 stayed up, 14 of them withdrawn by GOV.UK, while `PRIVACY.md`
+  said such records are always removed. The Wales scraper keeps whatever a
+  crawl did not reach, with the same result. Both now ask the source about
+  each record it no longer lists and remove the ones it confirms have gone
+  (`drop_withdrawn`, `find_withdrawn`). Absence from a crawl is never enough
+  on its own, and a run that would remove more than 50 stops. Print counts,
+  never addresses: the run log is public.
 - **`FRONTEND_FIELDS` is an allowlist.** It replaced a denylist that shipped
   9.7 MB of never-read fields to every visitor.
 - **`Path.exists()` is true for an unfetched Git LFS pointer.** `build_site_data.py`
@@ -172,7 +187,10 @@ present.
 
 - `data/tribunal_decisions_full.json` is gitignored and stored on the
   `full-dataset` release, which keeps the latest two copies. A takedown has to
-  reach those too: push the corrected file, then delete the previous asset.
+  reach those too: push the corrected file, then delete the previous asset. A
+  push that follows withdrawals at source does both: `withdrawn_at_source` in
+  the dataset's metadata tells it how many records to expect gone, and it
+  keeps no older copy.
 - `data/pdfs/` and `data/wales_pdfs/` are gitignored.
 - GOV.UK APIs are public and need no authentication. The scrapers rate-limit,
   back off on 429 without spending their retry budget, and write atomically.

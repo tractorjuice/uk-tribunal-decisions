@@ -24,6 +24,7 @@ import os
 import re
 import sys
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from threading import Lock
@@ -36,6 +37,21 @@ RETRY_DELAY = 2
 MAX_RATE_LIMIT_WAITS = 8  # 429s do not consume MAX_RETRIES; bound them separately
 SAVE_EVERY = 100  # Save progress every N decisions
 REQUEST_DELAY = 0.15  # Seconds between requests per thread
+
+# What GOV.UK serves at the address of a decision that has left the index.
+WITHDRAWN = "withdrawn"  # nothing, or the notice left where a page used to be
+LIVE = "live"            # the decision itself
+UNKNOWN = "unknown"      # no answer about this address
+
+DECISION_DOCUMENT_TYPE = "residential_property_tribunal_decision"
+# What the Content API returns for an address whose page was taken away. A
+# redirect counts: wherever it leads, the decision is no longer at this address,
+# and a decision it leads to has an index entry of its own.
+TOMBSTONE_DOCUMENT_TYPES = {"gone", "redirect"}
+
+# GOV.UK withdraws a decision or two in a busy month. More than this in one run
+# is likelier to be a fault there or here than a real clear-out.
+MAX_WITHDRAWN = 50
 
 
 progress_lock = Lock()
@@ -112,21 +128,18 @@ def merge_latest_index(input_db: dict, existing_db: dict) -> tuple[dict, int, in
             merged_decisions.append(decision)
             added += 1
 
-    # Records that were enriched before but are no longer in the index — upstream
-    # re-slugged or unpublished them. Dropping them would discard their full_text
-    # for good, including text recovered from PDFs that are not in version
-    # control. Keep them and let the operator decide.
+    # Records that were enriched before but are no longer in the index. Upstream
+    # may have withdrawn them, or the crawl may have fallen short. Dropping them
+    # here would discard their full_text for good on the strength of a crawl
+    # alone, so they are marked, and drop_withdrawn() asks GOV.UK about each.
     retired = [
         existing_by_key[key]
         for key in existing_by_key
         if key not in seen_keys
     ]
-    if retired:
-        print(f"  {len(retired)} previously enriched record(s) are no longer in the "
-              f"index — keeping them (marked _retired_from_index)")
-        for decision in retired:
-            decision["_retired_from_index"] = True
-            merged_decisions.append(decision)
+    for decision in retired:
+        decision["_retired_from_index"] = True
+        merged_decisions.append(decision)
 
     input_db["decisions"] = merged_decisions
     input_db.setdefault("metadata", {})
@@ -134,6 +147,81 @@ def merge_latest_index(input_db: dict, existing_db: dict) -> tuple[dict, int, in
     input_db["metadata"]["new_records_for_enrichment"] = added
     input_db["metadata"]["retired_from_index"] = len(retired)
     return input_db, reused, added
+
+
+def source_status(gov_uk_path: str, session: requests.Session) -> str:
+    """What GOV.UK now serves at the address of a decision missing from the index.
+
+    WITHDRAWN needs an answer about this address: a 404, a 410, or the "gone"
+    or "redirect" document left where a page used to be. A server error, an
+    HTTP redirect or a page that is not JSON says nothing about the decision,
+    so it is UNKNOWN and the record is kept for the next run to ask again.
+    """
+    url = CONTENT_API + gov_uk_path
+    for attempt in range(MAX_RETRIES):
+        time.sleep(REQUEST_DELAY)
+        try:
+            resp = session.get(url, timeout=30, allow_redirects=False)
+            if resp.status_code in (404, 410):
+                return WITHDRAWN
+            if 300 <= resp.status_code < 400:
+                return UNKNOWN
+            if resp.status_code == 200:
+                document = resp.json()
+                document_type = document.get("document_type") if isinstance(document, dict) else None
+                if document_type in TOMBSTONE_DOCUMENT_TYPES:
+                    return WITHDRAWN
+                return LIVE if document_type == DECISION_DOCUMENT_TYPE else UNKNOWN
+        except (requests.RequestException, ValueError):
+            pass
+        if attempt < MAX_RETRIES - 1:
+            time.sleep(RETRY_DELAY * (attempt + 1))
+    return UNKNOWN
+
+
+def drop_withdrawn(db: dict, status_of, limit: int = MAX_WITHDRAWN) -> Counter:
+    """Remove the records GOV.UK has withdrawn, and keep the others it no longer lists.
+
+    `status_of` takes a gov_uk_path and returns WITHDRAWN, LIVE or UNKNOWN.
+    Only records marked `_retired_from_index` are asked about. A record goes
+    only when the index has dropped it and GOV.UK confirms it is withdrawn, so
+    a short crawl or an outage removes nothing.
+
+    PRIVACY.md promises that a decision removed at source is removed here.
+    Until this ran, such records were marked and published all the same.
+
+    Prints counts only. The run log of a public repository is public, and
+    these are the decisions somebody had taken down.
+    """
+    decisions = db["decisions"]
+    statuses = {}
+    for position, decision in enumerate(decisions):
+        if decision.get("_retired_from_index"):
+            path = decision.get("gov_uk_path", "")
+            statuses[position] = status_of(path) if path else UNKNOWN
+
+    counts = Counter(statuses.values())
+    if counts[WITHDRAWN] > limit:
+        raise SystemExit(
+            f"GOV.UK reports {counts[WITHDRAWN]} decisions withdrawn in one run, more "
+            f"than the limit of {limit}. Nothing was removed or saved. If the "
+            "withdrawals are real, run again with a higher --max-withdrawn."
+        )
+
+    db["decisions"] = [d for position, d in enumerate(decisions)
+                       if statuses.get(position) != WITHDRAWN]
+    db.setdefault("metadata", {})
+    # Read by full_dataset_store.py: a dataset this much smaller is expected,
+    # and the copies that still hold these records have to go.
+    db["metadata"]["withdrawn_at_source"] = counts[WITHDRAWN]
+    db["metadata"]["retired_from_index"] = counts[LIVE] + counts[UNKNOWN]
+
+    if statuses:
+        print(f"  {len(statuses)} previously enriched record(s) are no longer in the index: "
+              f"{counts[WITHDRAWN]} withdrawn at source and removed, "
+              f"{counts[LIVE]} still published there and kept, "
+              f"{counts[UNKNOWN]} could not be checked and kept")
+    return counts
 
 
 def fetch_decision_detail(gov_uk_path: str, session: requests.Session) -> dict | None:
@@ -286,6 +374,13 @@ def main():
         default=4,
         help="Number of concurrent requests (default: 4)",
     )
+    parser.add_argument(
+        "--max-withdrawn",
+        type=int,
+        default=MAX_WITHDRAWN,
+        help="Stop without saving if GOV.UK reports more decisions than this "
+             f"withdrawn in one run (default: {MAX_WITHDRAWN})",
+    )
     args = parser.parse_args()
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -294,6 +389,13 @@ def main():
         args.input = os.path.join(data_dir, "tribunal_decisions.json")
     if args.output is None:
         args.output = os.path.join(data_dir, "tribunal_decisions_full.json")
+
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": "GrantleyGardens-TribunalResearch/1.0 (legal research)",
+        "Accept": "application/json",
+    })
+    withdrawn = 0
 
     # Load existing data - prefer output file if it exists (for resume), but merge
     # it with the latest input index so newly published decisions are not skipped.
@@ -307,6 +409,9 @@ def main():
         db, reused, added = merge_latest_index(input_db, existing_db)
         print(f"Reused enriched records: {reused:,}")
         print(f"New records to enrich: {added:,}")
+        withdrawn = drop_withdrawn(
+            db, lambda path: source_status(path, session), args.max_withdrawn
+        )[WITHDRAWN]
     else:
         print(f"Loading from {args.input}...")
         with open(args.input, "r", encoding="utf-8") as f:
@@ -325,17 +430,14 @@ def main():
     print(f"Output: {args.output}")
     print()
 
+    db.setdefault("metadata", {})
+
     if remaining == 0:
         print("All decisions already enriched!")
+        if withdrawn:
+            # Nothing to fetch is no reason to leave withdrawn records on disk.
+            save_progress(db, args.output)
         return
-
-    session = requests.Session()
-    session.headers.update({
-        "User-Agent": "GrantleyGardens-TribunalResearch/1.0 (legal research)",
-        "Accept": "application/json",
-    })
-
-    db.setdefault("metadata", {})
 
     start_time = time.time()
     batch_count = 0

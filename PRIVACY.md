@@ -84,9 +84,14 @@ and it is still here, please open an issue rather than waiting.
 
 ## Retention and refresh
 
-The dataset is rebuilt from the official sources on a weekly schedule. Records
-that disappear upstream are flagged rather than silently deleted, so that a
-removal can be reviewed rather than being mistaken for a scraping failure.
+The dataset is rebuilt from the official sources on a weekly schedule. When a
+decision is no longer listed at its source, the refresh asks the source for
+that decision's own page. If the source confirms the decision has been
+withdrawn, the record is removed here in the same run: from the site, from the
+search index and from the stored copies of the full dataset. If the page is
+still published, or the source cannot be reached, the record is kept and
+checked again at the next refresh, so that a failed crawl is not mistaken for a
+removal.
 
 ## Not affiliated
 

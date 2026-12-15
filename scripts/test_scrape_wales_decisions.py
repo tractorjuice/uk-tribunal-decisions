@@ -287,5 +287,160 @@ class TestFieldsAreReadAgainFromStoredText(unittest.TestCase):
         self.assertEqual(unnamed["text_source"], "ocr")
 
 
+class StatusSession:
+    """Stands in for the Wales site: answers each address with a status code."""
+
+    def __init__(self, statuses):
+        self.statuses = statuses
+        self.requests = []
+
+    def get(self, url, **kwargs):
+        self.requests.append(url)
+        status = self.statuses[url]
+        if isinstance(status, Exception):
+            raise status
+        response = Response(b"")
+        response.status_code = status
+        return response
+
+
+class TestPageStatus(unittest.TestCase):
+    """What the Wales site serves at the address of a decision it no longer lists."""
+
+    URL = wales.BASE_URL + "/lvt-example"
+
+    def status(self, answer):
+        with mock.patch.object(wales.time, "sleep"):
+            return wales.page_status(self.URL, StatusSession({self.URL: answer}))
+
+    def test_an_unpublished_page_is_withdrawn(self):
+        # The site answers 403 "Access denied" for a decision it has unpublished.
+        self.assertEqual(self.status(403), wales.WITHDRAWN)
+
+    def test_a_missing_page_is_withdrawn(self):
+        self.assertEqual(self.status(404), wales.WITHDRAWN)
+        self.assertEqual(self.status(410), wales.WITHDRAWN)
+
+    def test_a_page_that_loads_is_live(self):
+        self.assertEqual(self.status(200), wales.LIVE)
+
+    def test_a_server_error_is_unknown(self):
+        self.assertEqual(self.status(503), wales.UNKNOWN)
+
+    def test_a_network_failure_is_unknown(self):
+        self.assertEqual(self.status(wales.requests.ConnectionError("down")), wales.UNKNOWN)
+
+    def test_a_redirect_is_unknown(self):
+        self.assertEqual(self.status(302), wales.UNKNOWN)
+
+
+class TestWithdrawnDecisionsAreRemoved(unittest.TestCase):
+    """The crawl merges into what is on disk, so a decision the tribunal took
+    down stayed here for good: in the dataset, on the site, and as text in the
+    committed PDF manifest. One had been unpublished at source and was still
+    published here."""
+
+    LISTED = {"url": wales.BASE_URL + "/lvt-listed", "case_reference": "LVT/0001/01/24",
+              "pdf_url": TEXT_URL, "full_text": "The application is dismissed.",
+              "text_source": "pdf"}
+    DELISTED = {"url": wales.BASE_URL + "/lvt-delisted", "case_reference": "LVT/0002/01/24",
+                "pdf_url": SCAN_URL, "full_text": "The appeal is allowed.",
+                "text_source": "ocr"}
+    ENTRY = {"slug": "/lvt-listed", "case_reference": "LVT/0001/01/24"}
+
+    def run_main(self, delisted_status, listed_status=200, extra_args=(), unread_pages=0,
+                 existing=None):
+        existing = existing if existing is not None else [self.LISTED, self.DELISTED]
+        statuses = {self.LISTED["url"]: listed_status}
+        statuses.update({r["url"]: delisted_status for r in existing
+                         if r["url"] != self.LISTED["url"]})
+        session = StatusSession(statuses)
+
+        def list_pages(session, delay, unread=None):
+            unread.extend(["a list page"] * unread_pages)
+            return [dict(self.ENTRY)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            (data / "wales_pdfs").mkdir(parents=True)
+            (Path(tmp) / "scripts").mkdir()  # main() reaches data/ through ../
+            output = data / "wales.json"
+            output.write_text(json.dumps({"metadata": {}, "decisions": existing}))
+            manifest = data / "wales_pdf_manifest.json"
+            manifest.write_text(json.dumps({"metadata": {}, "pdfs": [
+                {"url": TEXT_URL, "text": "The application is dismissed."},
+                {"url": SCAN_URL, "text": "The appeal is allowed."},
+            ]}))
+            saved_pdf = data / "wales_pdfs" / wales.pdf_filename_from_url(SCAN_URL)
+            saved_pdf.write_bytes(b"%PDF-1.4")
+            argv = ["scrape_wales_decisions.py", "--output", str(output), "--skip-pdfs",
+                    *extra_args]
+            printed = io.StringIO()
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(wales, "SCRIPT_DIR", str(Path(tmp) / "scripts")), \
+                 mock.patch.object(wales, "create_session", return_value=session), \
+                 mock.patch.object(wales, "scrape_list_pages", side_effect=list_pages), \
+                 mock.patch.object(wales.time, "sleep"), \
+                 contextlib.redirect_stdout(printed):
+                code = wales.main()
+            return {
+                "code": code,
+                "urls": [d["url"] for d in json.loads(output.read_text())["decisions"]],
+                "manifest": [e["url"] for e in json.loads(manifest.read_text())["pdfs"]],
+                "pdf_on_disk": saved_pdf.exists(),
+                "requests": session.requests,
+                "printed": printed.getvalue(),
+            }
+
+    def test_a_decision_unpublished_at_source_leaves_the_dataset(self):
+        result = self.run_main(delisted_status=403)
+        self.assertEqual(result["urls"], [self.LISTED["url"]])
+        self.assertFalse(result["code"])  # a smaller dataset is expected, not an error
+
+    def test_its_text_leaves_the_manifest_and_its_pdf_the_disk(self):
+        result = self.run_main(delisted_status=403)
+        self.assertEqual(result["manifest"], [TEXT_URL])
+        self.assertFalse(result["pdf_on_disk"])
+
+    def test_a_decision_still_published_but_unlisted_is_kept(self):
+        result = self.run_main(delisted_status=200)
+        self.assertEqual(len(result["urls"]), 2)
+        self.assertEqual(result["manifest"], [TEXT_URL, SCAN_URL])
+        self.assertTrue(result["pdf_on_disk"])
+
+    def test_a_decision_that_could_not_be_checked_is_kept(self):
+        result = self.run_main(delisted_status=503)
+        self.assertEqual(len(result["urls"]), 2)
+
+    def test_nothing_is_checked_when_a_list_page_could_not_be_read(self):
+        # The decision may be missing only because its list page was.
+        result = self.run_main(delisted_status=403, unread_pages=1)
+        self.assertEqual(len(result["urls"]), 2)
+        self.assertEqual(result["requests"], [])
+
+    def test_nothing_is_checked_on_a_sample_run(self):
+        result = self.run_main(delisted_status=403, extra_args=["--sample", "1"])
+        self.assertEqual(len(result["urls"]), 2)
+        self.assertEqual(result["requests"], [])
+
+    def test_a_refusal_counts_only_if_a_listed_decision_still_loads(self):
+        # A firewall that starts refusing the scraper answers 403 for every page.
+        result = self.run_main(delisted_status=403, listed_status=403)
+        self.assertEqual(len(result["urls"]), 2)
+
+    def test_too_many_withdrawals_stop_the_run_and_write_nothing(self):
+        gone = [{"url": f"{wales.BASE_URL}/lvt-gone-{n}", "full_text": "Dismissed."}
+                for n in range(3)]
+        result = self.run_main(delisted_status=404, existing=[self.LISTED, *gone],
+                               extra_args=["--max-withdrawn", "2"])
+        self.assertEqual(result["code"], 1)
+        self.assertEqual(len(result["urls"]), 4)
+
+    def test_the_log_gives_counts_and_no_addresses(self):
+        result = self.run_main(delisted_status=403)
+        self.assertIn("1 withdrawn", result["printed"])
+        self.assertNotIn("lvt-delisted", result["printed"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
