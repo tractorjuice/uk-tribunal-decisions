@@ -642,5 +642,95 @@ class TestRegionCodes(unittest.TestCase):
         self.assertGreaterEqual(len(codes[0]), len(codes[-1]))
 
 
+class TestCaseReferenceRepair(unittest.TestCase):
+    """Where a title holds no reference, the index gives none and the one held
+    from an earlier run is kept. An older title parser took whatever followed
+    the last colon, so for a few decisions the value held is the end of the
+    address. The text was never searched for the real one, because a value was
+    already there."""
+
+    TEXT = ("FIRST-TIER TRIBUNAL PROPERTY CHAMBER\n"
+            "Case reference : LON/00AB/LSC/2026/0001\n"
+            "Property : 1 Example Road, London E1 1AA\n")
+
+    def repair(self, **fields):
+        decision = {"region_code": "LON", "full_text": self.TEXT, **fields}
+        counts = E.fix_case_references([decision])
+        return decision, counts
+
+    def test_the_end_of_the_address_is_not_a_reference(self):
+        decision, counts = self.repair(
+            case_reference="1 Example Road, London E1 1AA",
+            property_address="1 Example Road, London E1 1AA: 1 Example Road, London E1 1AA",
+            full_text="")
+        self.assertEqual(decision["case_reference"], "")
+        self.assertEqual(counts, (1, 0))
+
+    def test_the_real_reference_is_then_found_in_the_text(self):
+        # The region was already known, and the search used to run only when
+        # it was not.
+        decision, counts = self.repair(
+            case_reference="London E1 1AA",
+            property_address="Flats 1-4: 1 Example Road: London E1 1AA")
+        self.assertEqual(decision["case_reference"], "LON/00AB/LSC/2026/0001")
+        self.assertEqual(counts, (1, 1))
+
+    def test_characters_that_cannot_be_seen_do_not_hide_an_echo(self):
+        decision, _ = self.repair(
+            case_reference="\u200b1 Example Road, London E1 1AA\u200b",
+            property_address="Example House: 1 Example Road, London E1 1AA")
+        self.assertEqual(decision["case_reference"], "LON/00AB/LSC/2026/0001")
+
+    def test_a_missing_reference_is_found_in_the_text(self):
+        decision, counts = self.repair(case_reference="",
+                                       property_address="1 Example Road, London E1 1AA")
+        self.assertEqual(decision["case_reference"], "LON/00AB/LSC/2026/0001")
+        self.assertEqual(counts, (0, 1))
+
+    def test_a_full_stop_after_a_reference_in_the_text_is_not_part_of_it(self):
+        decision, _ = self.repair(
+            case_reference="", property_address="1 Example Road",
+            full_text="Case reference LON/00AB/LSC/2026/0001. The Tribunal decides")
+        self.assertEqual(decision["case_reference"], "LON/00AB/LSC/2026/0001")
+
+    def test_a_full_stop_held_after_a_reference_is_removed(self):
+        decision, _ = self.repair(case_reference="LON/00AB/LSC/2026/0001.",
+                                  property_address="1 Example Road, London E1 1AA")
+        self.assertEqual(decision["case_reference"], "LON/00AB/LSC/2026/0001")
+
+    def test_characters_that_cannot_be_seen_are_taken_out_of_a_reference(self):
+        decision, _ = self.repair(case_reference="LON/00AB/LSC/2026/0001\u200b",
+                                  property_address="1 Example Road, London E1 1AA")
+        self.assertEqual(decision["case_reference"], "LON/00AB/LSC/2026/0001")
+
+    def test_a_reference_is_left_alone(self):
+        for held in ("LON/00AB/LSC/2026/0099", "LC-2023-000710",
+                     "LON/00AB/LSC/2026/0001 & LON/00AB/LVM/2026/0011", "MAN/00AB/F77/2024/0650 (Revised)"):
+            with self.subTest(held=held):
+                decision, counts = self.repair(case_reference=held,
+                                               property_address="1 Example Road, London E1 1AA")
+                self.assertEqual(decision["case_reference"], held)
+                self.assertEqual(counts, (0, 0))
+
+    def test_a_reference_is_kept_when_the_address_merely_has_a_colon(self):
+        decision, _ = self.repair(case_reference="LON/00AB/LSC/2026/0099",
+                                  property_address="Flat 2: The Annexe, 1 Example Road")
+        self.assertEqual(decision["case_reference"], "LON/00AB/LSC/2026/0099")
+
+    def test_no_text_and_no_reference_stays_empty(self):
+        decision, counts = self.repair(case_reference="", property_address="1 Example Road",
+                                       full_text="")
+        self.assertEqual(decision["case_reference"], "")
+        self.assertEqual(counts, (0, 0))
+
+    def test_the_region_is_then_read_from_the_reference_found(self):
+        decision = {"case_reference": "", "region_code": "",
+                    "property_address": "1 Example Road, London E1 1AA", "full_text": self.TEXT}
+        E.fix_case_references([decision])
+        E.fix_missing_region_codes([decision])
+        self.assertEqual(decision["region_code"], "LON")
+        self.assertEqual(decision["case_reference"], "LON/00AB/LSC/2026/0001")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
