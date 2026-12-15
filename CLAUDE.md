@@ -24,12 +24,12 @@ python3 scripts/full_dataset_store.py push [--input FILE] [--allow-shrink]
 
 # England, in order
 python3 scripts/scrape_tribunal_decisions.py [--output FILE] [--batch-size N] [--allow-shrink]
-python3 scripts/enrich_tribunal_decisions.py [--input FILE] [--output FILE] [--concurrency N]
+python3 scripts/enrich_tribunal_decisions.py [--input FILE] [--output FILE] [--concurrency N] [--max-refresh N]
 python3 scripts/fetch_pdfs.py [--sample N] [--all]   # decisions whose text is only in a PDF
 python3 scripts/extract_structured_fields.py [--input FILE] [--output FILE]
 
 # Wales
-python3 scripts/scrape_wales_decisions.py [--sample N] [--skip-pdfs] [--delay S] [--allow-shrink]
+python3 scripts/scrape_wales_decisions.py [--sample N] [--skip-pdfs] [--delay S] [--allow-shrink] [--recheck N]
 
 # Build the site
 python3 scripts/build_site_data.py [--input FILE] [--skip-pages] [--skip-search-index]
@@ -68,7 +68,10 @@ extractor (3).
    mutating them while the main thread serialised the same structure could abort
    a save. Resumable, checkpointing every 100 records; Ctrl-C cancels queued
    work and saves. A record that has left the index is kept unless the Content
-   API confirms GOV.UK has withdrawn it, and then it is removed.
+   API confirms GOV.UK has withdrawn it, and then it is removed. A record
+   whose `updated_at` in the index has moved since its text was fetched is
+   marked `_refresh_from_source` and fetched again; the mark stays until a
+   fetch succeeds.
 
 3. **Field extractor** (`extract_structured_fields.py`) — regex extraction from
    `full_text`, no network, ~45s. Also repairs `decision_date`, `region_code`
@@ -93,7 +96,9 @@ extractor (3).
    run extracts the fields again from each decision's stored text, as stage 3
    does for England. A decision that no list page links to is removed once its
    own page confirms the tribunal has taken it down, along with its manifest
-   entry.
+   entry. Each run also reads again the detail pages of the 100 decisions
+   checked longest ago (`source_checked`), and reads the PDF again where the
+   page now links a different one.
 
 6. **Site builder** (`build_site_data.py`) — writes `docs/data/decisions.json`,
    the sharded search index, hub pages, the sitemap, and the generated blocks in
@@ -118,6 +123,17 @@ These all caused real, published defects.
   happens in the enricher.
 - **Stage 3 must follow stage 2.** `ENRICHMENT_FIELDS` and `REPAIRED_FIELDS` in
   the enricher carry repaired values forward; only stage 3 recomputes them.
+- **Text fetched once is not text kept current.** Both scrapers skipped any
+  record that already had text, so a correction or redaction made by a
+  tribunal after the first fetch never arrived, and a repaired date or
+  reference was carried forward over the corrected one for good. A trial
+  against the live data found 4 dates and 2 references GOV.UK had since
+  corrected, and one decision in 600 with different text. The England index
+  now records `updated_at`, and the enricher fetches again whatever has
+  moved. The Wales site offers no such time, so its detail pages are read
+  again in rotation. When the source has changed, a value the index gives
+  wins over the one held; where the index gives none, the one held is kept.
+  Taking the index's emptiness lost 24 references in the same trial.
 - **One Act name nests inside another.** "Leasehold Reform Act" inside
   "Commonhold and Leasehold Reform Act", "Housing Act" inside "Local Government
   and Housing Act". Both leaked, publishing thousands of citations of Acts that
@@ -184,6 +200,11 @@ The enriched file adds `full_text`, `attachments`, `pdf_urls`,
 records add `data_source: "wales"`, `pdf_url`, and
 `decision_date_approximate: true` — the Wales tribunal publishes only a month
 and year, so the day in those dates is a placeholder.
+
+`updated_at` (England) is when GOV.UK last changed the decision, and
+`source_checked` (Wales) is the date its detail page was last read. Both exist
+to decide what to fetch again. Fields beginning with `_` are the pipeline's own
+notes and are never published.
 
 `docs/data/decisions.json` carries only `FRONTEND_FIELDS` plus a top-level
 `stats` object. Full text is not in it; it is in the search shards.

@@ -93,6 +93,11 @@ still published, or the source cannot be reached, the record is kept and
 checked again at the next refresh, so that a failed crawl is not mistaken for a
 removal.
 
+A decision amended at source is fetched again. For England this happens at the
+first refresh after GOV.UK records a change to the decision. The Wales tribunal
+publishes no record of changes, so each Wales decision is checked in rotation,
+about every nine weeks.
+
 ## Not affiliated
 
 This project is not affiliated with, endorsed by, or operated on behalf of

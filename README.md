@@ -138,6 +138,12 @@ them.
   usually the first paragraph under a "Decision" heading, cut to about 300
   characters. It points to the finding and is not a summary of the whole
   decision. A decision with no such statement has none.
+- A decision changed at its source is fetched again. For England the index
+  records when GOV.UK last changed each decision (`updated_at`), and a decision
+  is fetched again when that moves. The Wales site gives no such time, so each
+  refresh reads again the detail pages of the 100 decisions checked longest
+  ago, about nine weeks for all of them, and reads a PDF again when the page
+  links a different one.
 - A decision withdrawn at its source is removed here at the next refresh. A
   decision the source no longer lists is removed only once the source confirms
   it has gone, so a failed crawl removes nothing. See [PRIVACY.md](PRIVACY.md).

@@ -121,6 +121,17 @@ class TestCrawl(unittest.TestCase):
         self.assertLessEqual(crawls_started, scraper.CRAWL_ATTEMPTS)
 
 
+class TestIndexEntry(unittest.TestCase):
+
+    def test_the_api_is_asked_when_each_decision_last_changed(self):
+        self.assertIn("updated_at", scraper.FIELDS)
+
+    def test_the_entry_keeps_when_gov_uk_last_changed_the_decision(self):
+        # The enricher fetches a decision again when this moves.
+        entry = scraper.process_result({**result(1), "updated_at": "2026-12-11T16:30:00.000+00:00"})
+        self.assertEqual(entry["updated_at"], "2026-12-11T16:30:00.000+00:00")
+
+
 class TestRun(unittest.TestCase):
     """main(), with the index on disk in a temporary directory."""
 

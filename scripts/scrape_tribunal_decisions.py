@@ -32,6 +32,9 @@ FIELDS = [
     "description",
     "link",
     "public_timestamp",
+    # When GOV.UK last changed the decision. The enricher fetches a decision
+    # again when this moves; without it a correction never reached this mirror.
+    "updated_at",
     "tribunal_decision_category",
     "tribunal_decision_sub_category",
     "tribunal_decision_decision_date",
@@ -138,6 +141,7 @@ def process_result(result: dict) -> dict:
         ),
         "decision_date": result.get("tribunal_decision_decision_date", ""),
         "published_at": result.get("public_timestamp", ""),
+        "updated_at": result.get("updated_at", ""),
         "url": BASE_URL + result.get("link", ""),
         "gov_uk_path": result.get("link", ""),
     }
