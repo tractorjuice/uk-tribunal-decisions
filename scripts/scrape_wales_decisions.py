@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from datetime import datetime, timezone
 
 import requests
@@ -75,6 +76,16 @@ pdf_phase_skipped = False
 OCR_THRESHOLD = 100
 OCR_DPI = 300
 LIST_PAGE_DELAY = 1.0  # seconds between list page requests
+
+# What the site serves at the address of a decision no list page links to.
+WITHDRAWN = "withdrawn"
+LIVE = "live"
+UNKNOWN = "unknown"
+# The site answers 403 "Access denied" for a decision it has unpublished.
+WITHDRAWN_STATUS_CODES = {403, 404, 410}
+# More withdrawals than this in one run is likelier to be a fault at the source
+# or in this code than a real clear-out.
+MAX_WITHDRAWN = 50
 DETAIL_DELAY = 0.5  # seconds between detail/PDF requests
 
 # --- Regex patterns ---
@@ -157,6 +168,31 @@ def fetch_page(url, session, delay=0):
     return None
 
 
+def page_status(url, session, delay=0):
+    """What the site now serves at a decision's address: WITHDRAWN, LIVE or UNKNOWN.
+
+    fetch_page() cannot tell a page that has gone from one that failed to
+    load, and that difference is the whole question here. An error or a
+    redirect says nothing about the decision, so it is UNKNOWN.
+    """
+    for attempt in range(MAX_RETRIES):
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            resp = session.get(url, timeout=30, allow_redirects=False)
+            if resp.status_code in WITHDRAWN_STATUS_CODES:
+                return WITHDRAWN
+            if resp.status_code == 200:
+                return LIVE
+            if 300 <= resp.status_code < 400:
+                return UNKNOWN
+        except requests.RequestException:
+            pass
+        if attempt < MAX_RETRIES - 1:
+            time.sleep(RETRY_DELAY * (attempt + 1))
+    return UNKNOWN
+
+
 # --- Phase 1: List page scraping ---
 
 def generate_list_urls():
@@ -206,8 +242,12 @@ def parse_list_page(html, type_id):
     return decisions
 
 
-def scrape_list_pages(session, delay):
-    """Phase 1: Scrape all list pages to collect decision URLs."""
+def scrape_list_pages(session, delay, unread=None):
+    """Phase 1: Scrape all list pages to collect decision URLs.
+
+    The address of each list page that could not be read is added to `unread`.
+    A crawl with any such page cannot say which decisions have gone.
+    """
     urls = generate_list_urls()
     all_decisions = []
     seen_refs = set()
@@ -219,6 +259,8 @@ def scrape_list_pages(session, delay):
         html = fetch_page(url, session, delay=delay if i > 0 else 0)
         if html is None:
             print(f"  [{i+1}/{len(urls)}] {prefix} {start_year}-{start_year+1}: FAILED")
+            if unread is not None:
+                unread.append(url)
             continue
 
         page_decisions = parse_list_page(html, type_id)
@@ -734,6 +776,59 @@ def merge_records(existing_records, new_records):
     return list(merged.values())
 
 
+def find_withdrawn(records, listed_urls, session, delay):
+    """The records the tribunal has taken down, and a count of each answer.
+
+    Only records that no list page links to are asked about, and one goes
+    only if the site also refuses or cannot find its page. The site answers
+    an unpublished decision with 403, which is also what a firewall that has
+    started refusing this scraper would answer for everything. So a listed
+    decision is asked for first, and if that does not load no answer counts.
+
+    PRIVACY.md promises that a decision removed at source is removed here.
+    merge_records() keeps whatever a crawl did not reach, so until this ran a
+    withdrawn decision stayed for good.
+    """
+    unlisted = [r for r in records if r.get("url") and r["url"] not in listed_urls]
+    counts = Counter()
+    if not unlisted:
+        return [], counts
+    if page_status(min(listed_urls), session, delay) != LIVE:
+        counts[UNKNOWN] = len(unlisted)
+        return [], counts
+
+    withdrawn = []
+    for record in unlisted:
+        status = page_status(record["url"], session, delay)
+        counts[status] += 1
+        if status == WITHDRAWN:
+            withdrawn.append(record)
+    return withdrawn, counts
+
+
+def forget_pdfs(pdf_urls, manifest_path, pdf_dir):
+    """Take withdrawn decisions' PDFs out of the manifest and off the disk.
+
+    The manifest is committed and keeps each PDF's text, so a decision removed
+    from the dataset alone would still be published there.
+    """
+    pdf_urls = set(filter(None, pdf_urls))
+    if pdf_urls and os.path.exists(manifest_path):
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+        entries = manifest.get("pdfs", [])
+        kept = [e for e in entries if e.get("url") not in pdf_urls]
+        if len(kept) != len(entries):
+            manifest["pdfs"] = kept
+            if "total_pdfs" in manifest.get("metadata", {}):
+                manifest["metadata"]["total_pdfs"] = len(kept)
+            save_manifest(manifest, manifest_path)
+    for url in pdf_urls:
+        saved = os.path.join(pdf_dir, pdf_filename_from_url(url))
+        if os.path.exists(saved):
+            os.remove(saved)
+
+
 def save_decisions(records, output_path):
     """Atomic save of decisions file."""
     db = {
@@ -790,6 +885,13 @@ def main():
         help="Permit writing fewer decisions than are already on disk "
              "(refused by default, to stop a partial crawl deleting data)",
     )
+    parser.add_argument(
+        "--max-withdrawn",
+        type=int,
+        default=MAX_WITHDRAWN,
+        help="Stop without writing if the source reports more decisions than "
+             f"this withdrawn in one run (default: {MAX_WITHDRAWN})",
+    )
     args = parser.parse_args()
 
     data_dir = os.path.join(SCRIPT_DIR, "..", "data")
@@ -830,7 +932,12 @@ def main():
     start_time = time.time()
 
     # Phase 1: List pages
-    list_entries = scrape_list_pages(session, list_delay)
+    unread_pages = []
+    list_entries = scrape_list_pages(session, list_delay, unread_pages)
+    # Only a crawl that read every list page can say a decision has gone. One
+    # that found nothing at all has more likely met a changed page layout.
+    crawl_complete = bool(list_entries) and not unread_pages and not args.sample
+    listed_urls = {BASE_URL + entry["slug"] for entry in list_entries}
 
     if args.sample > 0:
         list_entries = list_entries[:args.sample]
@@ -859,7 +966,26 @@ def main():
         if r.get("full_text"):
             apply_text_fields(r)
 
-    if len(merged) < len(existing_records) and not args.allow_shrink:
+    # Decisions the tribunal has taken down leave with it. Counts only in the
+    # log: it is public, and these are decisions somebody had removed.
+    withdrawn = []
+    if crawl_complete:
+        withdrawn, answers = find_withdrawn(merged, listed_urls, session, detail_delay)
+        if len(withdrawn) > args.max_withdrawn:
+            print(f"\nERROR: the source reports {len(withdrawn)} decisions withdrawn in "
+                  f"one run, more than the limit of {args.max_withdrawn}.")
+            print("Nothing was written. If the withdrawals are real, run again "
+                  "with a higher --max-withdrawn.")
+            return 1
+        if answers:
+            print(f"\n  {sum(answers.values())} decision(s) are no longer on the list pages: "
+                  f"{answers[WITHDRAWN]} withdrawn at source and removed, "
+                  f"{answers[LIVE]} still published there and kept, "
+                  f"{answers[UNKNOWN]} could not be checked and kept")
+        gone = {id(r) for r in withdrawn}
+        merged = [r for r in merged if id(r) not in gone]
+
+    if len(merged) + len(withdrawn) < len(existing_records) and not args.allow_shrink:
         print(f"\nERROR: refusing to write {len(merged)} decisions over the "
               f"{len(existing_records)} already on disk.")
         print("Nothing was written. Re-run when the source site is reachable, "
@@ -867,6 +993,10 @@ def main():
         return 1
 
     save_decisions(merged, args.output)
+    if withdrawn:
+        still_used = {r.get("pdf_url") for r in merged}
+        forget_pdfs({r.get("pdf_url") for r in withdrawn} - still_used,
+                    manifest_path, pdf_dir)
 
     elapsed = time.time() - start_time
     missing_text = sum(1 for r in merged if r.get("pdf_url") and not r.get("full_text"))

@@ -36,7 +36,9 @@ scripts/
   verify_data.py                   Validates the published data
   test_extraction.py               Unit tests for the extraction regexes
   test_build_site_data.py          Unit tests for the site builder
-  test_scrape_wales_decisions.py   Unit tests for the Wales scraper's PDF phase
+  test_scrape_wales_decisions.py   Unit tests for the Wales scraper
+  test_enrich_tribunal_decisions.py  Unit tests for the England enricher
+  test_full_dataset_store.py       Unit tests for storing the full dataset
 ```
 
 ## Running the pipeline
@@ -133,6 +135,9 @@ them.
   usually the first paragraph under a "Decision" heading, cut to about 300
   characters. It points to the finding and is not a summary of the whole
   decision. A decision with no such statement has none.
+- A decision withdrawn at its source is removed here at the next refresh. A
+  decision the source no longer lists is removed only once the source confirms
+  it has gone, so a failed crawl removes nothing. See [PRIVACY.md](PRIVACY.md).
 - `legal_acts_cited` only includes Acts whose year matches a real Act. OCR of
   scanned decisions corrupts years often enough that unrecognised ones are
   dropped rather than published — see `LEGAL_ACTS` in

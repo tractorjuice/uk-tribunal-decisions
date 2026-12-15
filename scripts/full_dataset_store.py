@@ -19,6 +19,10 @@ Usage:
 
     # Upload the local copy (refuses to replace a larger dataset)
     python3 full_dataset_store.py push [--input FILE] [--allow-shrink]
+
+A dataset may be smaller by the number of decisions the enricher removed
+because GOV.UK had withdrawn them. After such a push no older copy is kept:
+the previous one still holds the withdrawn text.
 """
 
 import argparse
@@ -65,13 +69,21 @@ def stored_record_count(asset: dict) -> int:
     return int(ASSET_NAME.match(asset["name"]).group(2))
 
 
-def count_records(path: Path) -> int:
-    """Record count of a dataset file; stops if it is missing or not a dataset."""
+def summarise(path: Path) -> tuple[int, int]:
+    """Records in a dataset file, and how many its last enrichment removed
+    because the source had withdrawn them. Stops if it is not a dataset."""
     try:
         with open(path, encoding="utf-8") as f:
-            return len(json.load(f)["decisions"])
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+            db = json.load(f)
+        withdrawn = db.get("metadata", {}).get("withdrawn_at_source", 0)
+        return len(db["decisions"]), int(withdrawn or 0)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise SystemExit(f"{path} is not a usable dataset: {exc!r}")
+
+
+def count_records(path: Path) -> int:
+    """Record count of a dataset file; stops if it is missing or not a dataset."""
+    return summarise(path)[0]
 
 
 def pull(output: Path, force: bool) -> None:
@@ -107,15 +119,18 @@ def pull(output: Path, force: bool) -> None:
 
 
 def push(input_path: Path, allow_shrink: bool) -> None:
-    count = count_records(input_path)
+    count, withdrawn = summarise(input_path)
 
     assets = stored_assets()
     if assets:
         stored = stored_record_count(assets[-1])
-        if count < stored and not allow_shrink:
+        # Withdrawn decisions are the one expected way to lose records. Any
+        # further shortfall is still a failed crawl until someone says otherwise.
+        if count + withdrawn < stored and not allow_shrink:
             raise SystemExit(
                 f"{input_path} has {count:,} records but the stored copy has "
-                f"{stored:,}. Refusing to shrink the dataset without --allow-shrink."
+                f"{stored:,}, and {withdrawn:,} withdrawn at source. Refusing to "
+                "shrink the dataset without --allow-shrink."
             )
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -135,7 +150,12 @@ def push(input_path: Path, allow_shrink: bool) -> None:
     if uploaded is None or uploaded["size"] != size:
         raise SystemExit(f"{name} did not land intact; older copies were left in place.")
 
-    for old in assets[:-KEEP_VERSIONS]:
+    # A takedown has to reach every copy. The one kept for rollback still holds
+    # the records just removed, so this once it goes too.
+    keep = 1 if withdrawn else KEEP_VERSIONS
+    if withdrawn:
+        print(f"{withdrawn:,} decision(s) were withdrawn at source: keeping no older copy")
+    for old in assets[:-keep]:
         print(f"Removing old copy {old['name']}")
         gh("release", "delete-asset", RELEASE_TAG, old["name"], "--yes")
 
