@@ -39,6 +39,7 @@ scripts/
   test_scrape_wales_decisions.py   Unit tests for the Wales scraper
   test_enrich_tribunal_decisions.py  Unit tests for the England enricher
   test_full_dataset_store.py       Unit tests for storing the full dataset
+  test_fetch_pdfs.py               Unit tests for the England PDF fetcher
 ```
 
 ## Running the pipeline
@@ -52,19 +53,18 @@ England, in order:
 ```bash
 python3 scripts/scrape_tribunal_decisions.py     # ~5 min
 python3 scripts/enrich_tribunal_decisions.py     # ~15 min, resumable
+python3 scripts/fetch_pdfs.py                    # a few PDFs; skips known scans
 python3 scripts/extract_structured_fields.py     # ~45 sec, no network
 ```
 
-Stage 3 must follow stage 2. Enrichment carries previously repaired fields
-forward, but only extraction recomputes them from the text.
+Field extraction must follow enrichment. Enrichment carries previously
+repaired fields forward, but only extraction recomputes them from the text.
 
-Optionally, for the decisions whose text is only in an attached PDF (downloads
-to a gitignored directory, several GB with `--all`):
-
-```bash
-python3 scripts/fetch_pdfs.py
-python3 scripts/extract_structured_fields.py     # re-run over the new text
-```
+`fetch_pdfs.py` reads the decisions whose text is only in an attached PDF,
+about twenty a year. It downloads to a gitignored directory and fetches only
+decisions that still have no text. A scanned PDF has no text to read and is
+recorded in `pdf_manifest.json`, so it is not downloaded again. `--all`
+downloads every PDF, which is several GB.
 
 Wales:
 

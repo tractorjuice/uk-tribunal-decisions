@@ -22,8 +22,10 @@ Usage:
 """
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -115,19 +117,33 @@ def extract_text_from_pdf(pdf_path):
 
 
 def pdf_filename_from_url(url):
-    """Generate a safe filename from a PDF URL."""
-    # URLs look like /government/uploads/system/uploads/attachment_data/file/12345/foo.pdf
-    parts = url.rstrip("/").split("/")
-    filename = parts[-1] if parts else "unknown.pdf"
-    # Prepend the numeric file ID for uniqueness
-    file_id = ""
-    for part in reversed(parts[:-1]):
-        if part.isdigit():
-            file_id = part
-            break
-    if file_id:
-        return f"{file_id}_{filename}"
-    return filename
+    """The file name a PDF is saved under: unique to its whole address.
+
+    The name used to be the last part of the address, with a numeric id in
+    front when the address had one. GOV.UK attachments are now served from
+    /media/<24 hex characters>/<name>, which has no numeric part, so every PDF
+    was saved under its bare name and 101 different decisions shared
+    `Decision.pdf`. A hash of the address cannot collide that way. The name is
+    kept after it, cut down to safe characters, so the folder stays readable.
+    """
+    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", url.rstrip("/").rsplit("/", 1)[-1])
+    return f"{digest}_{name[-120:] or 'unknown.pdf'}"
+
+
+def index_manifest(entries):
+    """One manifest entry per PDF address, without `local_path`.
+
+    `local_path` was the absolute path on whichever machine ran the fetcher.
+    It was wrong everywhere else, so the saved files were never found again,
+    and where it was right it pointed at a name several PDFs shared. Where a
+    PDF is saved is now worked out from its address every time.
+    """
+    index = {}
+    for entry in entries:
+        if entry.get("url"):
+            index[entry["url"]] = {k: v for k, v in entry.items() if k != "local_path"}
+    return index
 
 
 def process_decision(decision, pdf_dir, session, manifest, manifest_index):
@@ -146,17 +162,25 @@ def process_decision(decision, pdf_dir, session, manifest, manifest_index):
         filename = pdf_filename_from_url(url)
         dest = os.path.join(pdf_dir, filename)
 
-        # Check manifest for already-downloaded PDFs. The manifest records what
-        # was downloaded, not the text — the text belongs in the decision record,
-        # and storing both put 12 MB of exact duplicates into version control.
-        if url in manifest_index and os.path.exists(manifest_index[url].get("local_path", "")):
-            entry = manifest_index[url]
-            if entry.get("text"):
-                all_text.append(entry["text"])
-            elif not entry.get("ocr_required"):
-                text, _ = extract_text_from_pdf(manifest_index[url]["local_path"])
-                if text.strip():
-                    all_text.append(text)
+        entry = manifest_index.get(url)
+
+        # A scan has no text layer and this script has no OCR, so downloading
+        # it again finds nothing again. Without this, a runner that starts
+        # with an empty data/pdfs/ fetched every known scan each week.
+        if entry and entry.get("ocr_required"):
+            pdf_entries.append(entry)
+            with progress_lock:
+                stats["skipped"] += 1
+            continue
+
+        # Already downloaded. The manifest records what was downloaded, not the
+        # text — the text belongs in the decision record, and storing both put
+        # 12 MB of exact duplicates into version control. `dest` comes from the
+        # address, so the file found there can only be this PDF.
+        if entry and not entry.get("error") and os.path.exists(dest):
+            text, _ = extract_text_from_pdf(dest)
+            if text.strip():
+                all_text.append(text)
             pdf_entries.append(entry)
             with progress_lock:
                 stats["skipped"] += 1
@@ -168,11 +192,7 @@ def process_decision(decision, pdf_dir, session, manifest, manifest_index):
         if not success:
             with progress_lock:
                 stats["errors"] += 1
-            pdf_entries.append({
-                "url": url,
-                "local_path": dest,
-                "error": True,
-            })
+            pdf_entries.append({"url": url, "error": True})
             continue
 
         with progress_lock:
@@ -193,7 +213,6 @@ def process_decision(decision, pdf_dir, session, manifest, manifest_index):
 
         entry = {
             "url": url,
-            "local_path": dest,
             "filename": filename,
             "case_reference": case_ref,
             "gov_uk_path": gov_uk_path,
@@ -267,14 +286,12 @@ def main():
 
     # Load existing manifest
     manifest = {"pdfs": [], "metadata": {}}
-    manifest_index = {}  # url -> entry for quick lookup
     if os.path.exists(manifest_path):
         print(f"Loading existing manifest from {manifest_path}...")
         with open(manifest_path, "r", encoding="utf-8") as f:
             manifest = json.load(f)
-        for entry in manifest.get("pdfs", []):
-            if entry.get("url"):
-                manifest_index[entry["url"]] = entry
+    manifest_index = index_manifest(manifest.get("pdfs", []))  # url -> entry
+    manifest["pdfs"] = list(manifest_index.values())
 
     # Select decisions to process
     if args.all:
@@ -306,6 +323,8 @@ def main():
     })
 
     os.makedirs(pdf_dir, exist_ok=True)
+    for key in stats:
+        stats[key] = 0
     start_time = time.time()
     batch_count = 0
 
@@ -396,6 +415,23 @@ def main():
     from_pdf = sum(1 for d in decisions if d.get("text_source") == "pdf")
     print(f"\nDecisions with full_text: {with_text:,}/{total:,}")
     print(f"Text from PDF extraction: {from_pdf:,}")
+
+    # What this run could not read, and why. These decisions are missing from
+    # full-text search, which nothing else reports.
+    without_text = [d for d in targets if not d.get("full_text")]
+    reasons = {"need OCR": 0, "download failed": 0, "no text found": 0}
+    for d in without_text:
+        entries = [manifest_index.get(url, {}) for url in d.get("pdf_urls", [])]
+        if any(e.get("error") for e in entries):
+            reasons["download failed"] += 1
+        elif any(e.get("ocr_required") for e in entries):
+            reasons["need OCR"] += 1
+        else:
+            reasons["no text found"] += 1
+    print(f"Decisions with a PDF and still no text: {len(without_text):,}")
+    for reason, count in reasons.items():
+        if count:
+            print(f"  {reason}: {count:,}")
 
 
 if __name__ == "__main__":

@@ -51,5 +51,10 @@ jobs:
         # A withdrawal has to get past the shrink guard and out of older copies.
         run: python3 scripts/test_full_dataset_store.py
 
+      - name: PDF fetcher unit tests
+        # PDFs sharing a file name overwrote each other, and one decision could
+        # be given the text of another.
+        run: python3 scripts/test_fetch_pdfs.py
+
       - name: Validate published data
         run: python3 scripts/verify_data.py

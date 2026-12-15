@@ -25,11 +25,8 @@ python3 scripts/full_dataset_store.py push [--input FILE] [--allow-shrink]
 # England, in order
 python3 scripts/scrape_tribunal_decisions.py [--output FILE] [--batch-size N]
 python3 scripts/enrich_tribunal_decisions.py [--input FILE] [--output FILE] [--concurrency N]
+python3 scripts/fetch_pdfs.py [--sample N] [--all]   # decisions whose text is only in a PDF
 python3 scripts/extract_structured_fields.py [--input FILE] [--output FILE]
-
-# Optional: decisions whose text is only in an attached PDF
-python3 scripts/fetch_pdfs.py [--sample N] [--all]
-python3 scripts/extract_structured_fields.py      # re-run over the new text
 
 # Wales
 python3 scripts/scrape_wales_decisions.py [--sample N] [--skip-pdfs] [--delay S] [--allow-shrink]
@@ -43,6 +40,7 @@ python3 scripts/test_build_site_data.py
 python3 scripts/test_scrape_wales_decisions.py   # OCR tests need tesseract
 python3 scripts/test_enrich_tribunal_decisions.py
 python3 scripts/test_full_dataset_store.py
+python3 scripts/test_fetch_pdfs.py
 python3 scripts/verify_data.py [--strict]
 ```
 
@@ -50,7 +48,9 @@ python3 scripts/verify_data.py [--strict]
 
 ## Architecture
 
-**Stages 1–4 England, 5 Wales, 6 combined.**
+**Stages 1–4 England, 5 Wales, 6 combined.** The numbers are names, not the
+running order: the PDF fetcher (4) runs between the enricher (2) and the field
+extractor (3).
 
 1. **Scraper** (`scrape_tribunal_decisions.py`) — GOV.UK Search API in batches,
    with an explicit `order` so the pagination windows are stable. Parses titles
@@ -74,7 +74,9 @@ python3 scripts/verify_data.py [--strict]
 
 4. **PDF fetcher** (`fetch_pdfs.py`) — downloads and extracts text for decisions
    with no inline text. PDFs go to gitignored `data/pdfs/`; the manifest records
-   *what was downloaded*, not the text.
+   *what was downloaded*, not the text. A file is saved under a hash of its
+   whole address. It has no OCR: a scan is recorded as `ocr_required` and not
+   downloaded again.
 
 5. **Wales scraper** (`scrape_wales_decisions.py`) — list pages × fiscal years,
    then detail pages, then PDFs. Merges into the existing dataset on `url`.
@@ -142,6 +144,14 @@ These all caused real, published defects.
   (`drop_withdrawn`, `find_withdrawn`). Absence from a crawl is never enough
   on its own, and a run that would remove more than 50 stops. Print counts,
   never addresses: the run log is public.
+- **A file name is not an identity.** PDFs were saved under the last part of
+  their address, with a numeric id in front where the address had one. GOV.UK
+  now serves every attachment from `/media/<24 hex characters>/<name>`, so no
+  id was found, 101 decisions shared `Decision.pdf`, and each download
+  replaced the last. A later run that found the file took its text for
+  whichever decision asked. The manifest also stored the path as it was on the
+  machine that wrote it. A PDF's path now comes from a hash of its address
+  every time and is never stored. See `pdf_filename_from_url`.
 - **`FRONTEND_FIELDS` is an allowlist.** It replaced a denylist that shipped
   9.7 MB of never-read fields to every visitor.
 - **`Path.exists()` is true for an unfetched Git LFS pointer.** `build_site_data.py`
