@@ -2110,15 +2110,6 @@
       "downloaded_at": "2026-02-24T11:12:01.029485+00:00"
     },
     {
-      "url": "https://residentialpropertytribunal.gov.wales/sites/residentialproperty/files/2023-07/rac-decision-21-briar-dene-swansea.pdf",
-      "filename": "2023-07_rac-decision-21-briar-dene-swansea.pdf",
-      "case_reference": "RAC/0036/02/23",
-      "page_count": 6,
-      "char_count": 12145,
-      "ocr_required": false,
-      "downloaded_at": "2026-02-24T11:12:02.491326+00:00"
-    },
-    {
       "url": "https://residentialpropertytribunal.gov.wales/sites/residentialproperty/files/2023-07/rac-decision-graigina-farmhouse-llanybydder.pdf",
       "filename": "2023-07_rac-decision-graigina-farmhouse-llanybydder.pdf",
       "case_reference": "RAC/0037/02/23",
@@ -8053,7 +8044,7 @@
     }
   ],
   "metadata": {
-    "last_run": "2026-12-14T04:33:39.648741+00:00",
-    "total_pdfs": 866
+    "last_run": "2026-12-15T16:06:36.379070+00:00",
+    "total_pdfs": 865
   }
 }
