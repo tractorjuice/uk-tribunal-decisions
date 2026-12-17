@@ -870,10 +870,72 @@ def fix_decision_dates(decisions):
     return fixed
 
 
+# --- Case reference fixing ---
+
+# Characters that take no room and mean nothing; they arrive with pasted text.
+_INVISIBLE = re.compile('[\u200b\u200c\u200d\u2060\ufeff]')
+_REFERENCE_IN_TEXT = re.compile(r'(' + REGION_CODE_ALTERNATION + r')/\S+')
+# A full stop or comma typed after a reference is not part of it.
+_AFTER_A_REFERENCE = '.,;: '
+
+
+def _plain(value):
+    return ' '.join(_INVISIBLE.sub('', value or '').replace('\u00a0', ' ').split()).strip(_AFTER_A_REFERENCE)
+
+
+def _echoes_address(reference, address):
+    """True if the 'reference' is only what follows the last colon of the address.
+
+    An older title parser took that for the reference whatever it was. Where a
+    title holds no reference, the index keeps the whole title as the address,
+    so the two can be compared.
+    """
+    _, colon, tail = (address or '').rpartition(':')
+    return bool(colon) and bool(_plain(reference)) and _plain(tail) == _plain(reference)
+
+
+def fix_case_references(decisions):
+    """Drop a reference that only echoes the address, then look for a missing one in the text.
+
+    The index gives the reference where the title has one. Where it does not,
+    the value held from an earlier run is kept, and this is where that value is
+    checked. The search of the text used to run only for a decision with no
+    region code, so an address sitting in the reference field stayed there.
+
+    Returns (echoes dropped, references found in the text).
+    """
+    dropped = 0
+    found = 0
+
+    for decision in decisions:
+        reference = decision.get('case_reference') or ''
+
+        if reference and _echoes_address(reference, decision.get('property_address')):
+            reference = ''
+            dropped += 1
+
+        if reference:
+            reference = _INVISIBLE.sub('', reference).strip().rstrip(_AFTER_A_REFERENCE)
+        else:
+            match = _REFERENCE_IN_TEXT.search((decision.get('full_text') or '')[:500])
+            if match:
+                reference = match.group(0).rstrip(_AFTER_A_REFERENCE)
+                found += 1
+
+        if reference != decision.get('case_reference'):
+            decision['case_reference'] = reference
+
+    return dropped, found
+
+
 # --- Region code fixing ---
 
 def fix_missing_region_codes(decisions):
-    """Fix missing and invalid region codes by searching case_reference, property_address, and full_text."""
+    """Fix missing and invalid region codes by searching case_reference, property_address, and full_text.
+
+    Run fix_case_references() first: it fills in a missing reference, which is
+    the first place this looks.
+    """
     ref_pattern = re.compile(
         r'\b(' + REGION_CODE_ALTERNATION + r')/'
     )
@@ -924,13 +986,6 @@ def fix_missing_region_codes(decisions):
 
         if found:
             decision['region_code'] = found
-            if not case_ref and text:
-                ref_m = re.search(
-                    r'(' + REGION_CODE_ALTERNATION + r')/\S+',
-                    text[:500]
-                )
-                if ref_m:
-                    decision['case_reference'] = ref_m.group(0)
             fixed_missing += 1
 
     return fixed_invalid, fixed_missing
@@ -1069,6 +1124,12 @@ def main():
         print(f"Fixed {date_fixes} decision date(s)\n")
     else:
         print("No date fixes needed\n")
+
+    # Drop references that are not references, and find missing ones
+    print("Checking case references...")
+    echoes_dropped, references_found = fix_case_references(decisions)
+    print(f"  Dropped {echoes_dropped} that only repeated the address")
+    print(f"  Found {references_found} missing reference(s) in the text\n")
 
     # Fix missing and invalid region codes
     print("Fixing missing/invalid region codes...")

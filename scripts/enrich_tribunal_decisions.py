@@ -89,12 +89,25 @@ REFRESH_FLAG = "_refresh_from_source"
 # to survive only if stage 3 happened to be re-run afterwards.
 #
 # A repaired value wins only when it is non-empty, so a newly-populated upstream
-# value is still picked up.
+# value is still picked up. It gives way when GOV.UK has changed the decision,
+# and a reference gives way when it is not one at all: see merge_latest_index().
 REPAIRED_FIELDS = {
     "decision_date",
     "region_code",
     "case_reference",
 }
+
+# What a case reference held from an earlier run has to look like to beat the
+# one the index gives: a regional office's ("LON/00AB/LSC/2026/0001") or the
+# Lands Chamber's ("LC-2023-000710"). An older title parser took whatever
+# followed the last colon of a title, so about 200 decisions held an address, a
+# note or a mistyped reference. Those must not outlive the parser.
+A_REFERENCE = re.compile(r"(?:[A-Z]{2,4}/\S|LC-\d{4}-\d)")
+
+
+def worth_keeping(field: str, held: str) -> bool:
+    """Whether a value held may stand against one the index gives."""
+    return field != "case_reference" or bool(A_REFERENCE.match(held))
 
 
 def decision_key(decision: dict) -> str:
@@ -139,8 +152,12 @@ def merge_latest_index(input_db: dict, existing_db: dict) -> tuple[dict, int, in
             # repairs it afresh. Where the index gives none, the value held is
             # kept: it may be one stage 3 recovered and cannot recover again.
             for field in REPAIRED_FIELDS:
-                if existing.get(field) and not (changed and decision.get(field)):
-                    merged[field] = existing[field]
+                held = existing.get(field)
+                if not held:
+                    continue
+                if decision.get(field) and (changed or not worth_keeping(field, held)):
+                    continue
+                merged[field] = held
             merged_decisions.append(merged)
             reused += 1
         else:

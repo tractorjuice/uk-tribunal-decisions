@@ -55,7 +55,8 @@ extractor (3).
 
 1. **Scraper** (`scrape_tribunal_decisions.py`) — GOV.UK Search API in batches,
    with an explicit `order` so the pagination windows are stable. Parses titles
-   into address, case reference and region code. Writes
+   into address, case reference and region code, finding the reference
+   wherever it sits in the title. Writes
    `data/tribunal_decisions.json`. This is the *raw* index: it still contains
    typo'd years and missing region codes, which stage 3 repairs. It is written
    only when the crawl is whole: as many distinct decisions as the API
@@ -123,6 +124,20 @@ These all caused real, published defects.
   happens in the enricher.
 - **Stage 3 must follow stage 2.** `ENRICHMENT_FIELDS` and `REPAIRED_FIELDS` in
   the enricher carry repaired values forward; only stage 3 recomputes them.
+- **A title is not always "Address: REFERENCE".** One in nine puts the
+  reference first, or joins the two with a dash, a comma or only a space, or
+  mistypes the reference. The parser split at the last colon and gave those no
+  reference and the whole title as the address, so about 2,150 addresses were
+  published with the reference inside them. An earlier parser had taken
+  whatever followed the last colon, and about 200 addresses, notes and
+  mistyped references were published as references. They outlived that
+  parser: a value held beats the index, so nothing replaced them, and the
+  text was not searched because a value was already there. `parse_title` now
+  finds the reference wherever it sits, a held reference that is not one gives
+  way to the index (`worth_keeping`), and `fix_case_references` drops one
+  that only repeats the address. A held reference that is one is kept, even
+  where the title differs: about 750 titles give a reference that the
+  decision's own text does not, and which is right is not known.
 - **Text fetched once is not text kept current.** Both scrapers skipped any
   record that already had text, so a correction or redaction made by a
   tribunal after the first fetch never arrived, and a repaired date or

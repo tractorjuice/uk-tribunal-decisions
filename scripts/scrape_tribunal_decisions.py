@@ -44,6 +44,54 @@ DOCUMENT_TYPE = "residential_property_tribunal_decision"
 # contain colons too, so the shape is checked before splitting on one.
 CASE_REF_SHAPE = re.compile(r"^[A-Z]{2,4}/\S+")
 
+# About one title in nine is not "Address: REFERENCE". The reference comes
+# first, or a dash, a comma or only a space joins the two, or the reference is
+# mistyped. Those titles got no reference and the whole title as the address.
+# The patterns below find a reference wherever it sits.
+
+# Characters that take no room and mean nothing. They arrive with pasted text,
+# and one in front of a reference hid it from the shape check above.
+INVISIBLE = re.compile("[\u200b\u200c\u200d\u2060\ufeff]")
+
+# The six regional offices. One of their codes opens nearly every reference,
+# sometimes after two or three letters of its own ("NS/LON/...").
+OFFICES = "LON|CHI|MAN|BIR|CAM|HAV"
+_GAP = r"\s*[/_.\-–]\s*"  # what gets typed between the parts of a reference
+
+# A reference in full: office, area, case type, year, number. Small letters,
+# spaces inside it, other marks between the parts and a slash left out after
+# the office or before the year are all met in titles. Because every part is
+# there, it can be written out again as it should read. Further case numbers
+# may follow ("0312, 0313 and 0314"); a number followed by a word is the start
+# of an address, not one of these.
+FULL_REF = re.compile(
+    r"(?<![A-Za-z0-9])(?:(?P<prefix>[A-Za-z]{2,3})\s*/\s*)?"
+    r"(?P<office>" + OFFICES + r")(?:" + _GAP + r"|\s*)"
+    r"(?P<area>[0-9Oo]{2}\s?[A-Za-z]{2})" + _GAP +
+    r"(?P<kind>[A-Za-z0-9]{2,4}?)(?:" + _GAP + r")?"
+    r"(?P<year>(?:19|20)\d{2})" + _GAP +
+    r"(?P<number>\d{3,5}[A-Za-z]?)(?![A-Za-z0-9])"
+    r"(?P<more>(?:\s*(?:,|&|and)\s*\d{4}(?=\s*(?:[,&:;.]|and\b|$)))*)",
+    re.IGNORECASE,
+)
+# The Upper Tribunal (Lands Chamber) numbers its cases differently.
+LANDS_REF = re.compile(
+    r"(?<![A-Za-z0-9])LC\s*[-–]\s*(?P<year>(?:19|20)\d{2})\s*[-–]\s*(?P<number>\d{3,6})(?![0-9])",
+    re.IGNORECASE,
+)
+# Anything else that begins as a reference does and runs on through at least
+# two more slashes: a reference with a part missing, doubled or mistyped. It
+# is kept as typed, because nothing says which part is wrong.
+LOOSE_REF = re.compile(
+    r"(?<![A-Za-z0-9])(?:[A-Za-z]{2,3}/)?(?:" + OFFICES + r")/[A-Za-z0-9]+(?:/[A-Za-z0-9]+){2,}",
+    re.IGNORECASE,
+)
+
+# What is left at either end of an address once a reference is taken out.
+_EDGES = " \t:;,.|/&+_[]-–—"
+# What is left between two references, or after the last: not an address.
+_JOINING = re.compile(r"(?:and|others?|ors|\(?\d+\)?|[\s.,&])*", re.IGNORECASE)
+
 DEFAULT_BATCH_SIZE = 500
 MAX_RETRIES = 3
 RETRY_DELAY = 5  # seconds
@@ -62,18 +110,70 @@ class IncompleteCrawl(Exception):
     """A crawl did not return the index whole."""
 
 
+def _full_reference(match) -> str:
+    parts = [match["office"], re.sub(r"\s", "", match["area"]), match["kind"],
+             match["year"], match["number"]]
+    if match["prefix"]:
+        parts.insert(0, match["prefix"])
+    return "/".join(parts).upper() + re.sub(r"\s+", " ", match["more"])
+
+
+def references_in(title: str) -> list:
+    """Every reference in a title, in order: (start, end, as it should read)."""
+    found = []
+    patterns = (
+        (FULL_REF, _full_reference),
+        (LANDS_REF, lambda m: f"LC-{m['year']}-{m['number']}"),
+        (LOOSE_REF, lambda m: m.group(0).upper()),
+    )
+    for pattern, as_it_should_read in patterns:
+        for match in pattern.finditer(title):
+            start, end = match.span()
+            # A stricter pattern has first claim on any part of the title.
+            if not any(start < e and s < end for s, e, _ in found):
+                found.append((start, end, as_it_should_read(match)))
+    return sorted(found)
+
+
 def parse_title(title: str) -> dict:
     """Extract property address and case reference from the title field."""
-    # Titles follow the pattern: "Address: CASE/REF/NUMBER"
+    title = INVISIBLE.sub("", title).replace("\u00a0", " ")
+
+    # Most titles follow the pattern: "Address: CASE/REF/NUMBER". Where the
+    # address part holds a reference too, the title names two cases and is
+    # read with the others below.
     parts = title.rsplit(":", 1)
-    if len(parts) == 2 and CASE_REF_SHAPE.match(parts[1].strip()):
+    if (len(parts) == 2 and CASE_REF_SHAPE.match(parts[1].strip())
+            and not references_in(parts[0])):
         return {
             "property_address": parts[0].strip(),
-            "case_reference": parts[1].strip(),
+            # A full stop or a dash typed after a reference is not part of it.
+            "case_reference": parts[1].strip().rstrip(".,;:-/ "),
         }
+
+    found = references_in(title)
+    if not found:
+        return {
+            "property_address": title.strip().rstrip(_EDGES),
+            "case_reference": "",
+        }
+
+    # The address is the first thing in the title, around the references, that
+    # is more than a joining word. A note after it ("Revised") is neither.
+    pieces, at = [], 0
+    for start, end, _ in found:
+        pieces.append(title[at:start])
+        at = end
+    pieces.append(title[at:])
+    pieces = [piece.strip(_EDGES) for piece in pieces]
+    address = next((piece for piece in pieces if not _JOINING.fullmatch(piece)), "")
+
+    references = list(dict.fromkeys(reference for _, _, reference in found))
     return {
-        "property_address": title.strip(),
-        "case_reference": "",
+        # A title that is nothing but a reference keeps it as its address,
+        # as it always has: the site has nothing else to show for the row.
+        "property_address": address or title.strip(),
+        "case_reference": " & ".join(references),
     }
 
 

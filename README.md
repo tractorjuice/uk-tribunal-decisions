@@ -123,6 +123,14 @@ them.
   `python3 scripts/full_dataset_store.py pull` fetches it (needs the GitHub CLI).
 - `case_reference` is **not** unique and is missing on a small number of
   records. Use `url` as the key.
+- `case_reference` and `property_address` are both read from the decision's
+  title on GOV.UK, which has no fixed layout. The reference is taken out
+  wherever it sits and the rest is the address. A reference typed with small
+  letters, spaces or the wrong marks between its parts is written out in the
+  usual form; one with a part missing or wrong is kept as typed. Where a title
+  has no reference, the first one in the decision's text is used. For about
+  one decision in twenty-five the title and the text give different
+  references, and nothing here says which is right.
 - Wales decisions carry `decision_date_approximate: true`. The Wales tribunal
   publishes only a month and year, so the day in those dates is a placeholder.
 - `data/tribunal_decisions.json` is the raw scrape, before repair. It still

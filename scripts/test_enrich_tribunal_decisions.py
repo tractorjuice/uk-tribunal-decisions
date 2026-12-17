@@ -307,12 +307,59 @@ class TestChangedDecisionsAreMarked(unittest.TestCase):
                             record(LISTED, updated_at=MONDAY, decision_date="2024-03-04"))
         self.assertEqual(merged["decision_date"], "2025-03-04")
 
-    def test_a_changed_decision_keeps_a_reference_the_index_does_not_give(self):
-        # The title did not parse, so the index has no reference. Taking that
-        # emptiness lost 24 references in a trial against the live data.
-        merged = self.merge(listed(LISTED, FRIDAY, case_reference=""),
-                            record(LISTED, updated_at=MONDAY, case_reference="LC-2023-000710"))
-        self.assertEqual(merged["case_reference"], "LC-2023-000710")
+    def test_a_reference_the_index_does_not_give_is_kept(self):
+        # The title has no reference, so the index has none, and the one held
+        # was found in the decision's text. Taking the index's emptiness lost
+        # 24 references in a trial against the live data.
+        for seen in (MONDAY, FRIDAY):
+            with self.subTest(changed=seen != MONDAY):
+                merged = self.merge(listed(LISTED, seen, case_reference=""),
+                                    record(LISTED, updated_at=MONDAY,
+                                           case_reference="LON/00AB/LSC/2026/0001"))
+                self.assertEqual(merged["case_reference"], "LON/00AB/LSC/2026/0001")
+
+
+class TestAValueHeldThatIsNoReference(unittest.TestCase):
+    """A value held beats the index until GOV.UK changes the decision. An
+    older title parser took whatever followed the last colon of a title, so
+    about 200 decisions held an address, a note or a mistyped reference. When
+    the parser was put right the index gave the real reference, and the value
+    held went on beating it."""
+
+    merge = TestChangedDecisionsAreMarked.merge
+    REAL = "LON/00AB/LSC/2026/0001"
+
+    def held_against_index(self, held, given=REAL):
+        merged = self.merge(listed(LISTED, MONDAY, case_reference=given),
+                            record(LISTED, updated_at=MONDAY, case_reference=held))
+        return merged["case_reference"]
+
+    def test_an_address_held_as_the_reference_gives_way_to_the_real_one(self):
+        self.assertEqual(self.held_against_index("1 Example Road, London E1 1AA"), self.REAL)
+
+    def test_so_does_a_note_or_a_mistyped_reference(self):
+        for held in ("PAPERREMOTE", "Various Properties", "lon/00ab/lsc/2026/0001",
+                     "LON/ 00AB/LSC/2026/0001", "\u200bLON/00AB/LSC/2026/0001",
+                     "LON_00AB_LSC_2026_0001", "00AB/LSC/LON/2026/0001"):
+            with self.subTest(held=held):
+                self.assertEqual(self.held_against_index(held), self.REAL)
+
+    def test_a_reference_found_in_the_text_is_not_replaced_by_the_titles(self):
+        # About 750 titles give a reference that the decision itself does
+        # not. Which is right is not known, so an unchanged decision keeps
+        # the one it has.
+        self.assertEqual(self.held_against_index("LON/00XY/LSC/2026/0001"),
+                         "LON/00XY/LSC/2026/0001")
+
+    def test_a_lands_chamber_reference_is_a_reference(self):
+        self.assertEqual(self.held_against_index("LC-2023-000710", given="LC-2023-000711"),
+                         "LC-2023-000710")
+
+    def test_a_region_held_is_not_judged_by_the_reference(self):
+        merged = self.merge(
+            listed(LISTED, MONDAY, case_reference=self.REAL, region_code="LON"),
+            record(LISTED, updated_at=MONDAY, case_reference="PAPERREMOTE", region_code="CAM"))
+        self.assertEqual(merged["region_code"], "CAM")
 
     def test_an_unchanged_decision_keeps_its_repaired_date(self):
         merged = self.merge(listed(LISTED, MONDAY, decision_date="3034-03-04"),
