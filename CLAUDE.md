@@ -164,7 +164,10 @@ These all caused real, published defects.
   a decision with no text before clearing its fields, so those 17 went on
   showing parties, and seven an outcome, from text no longer held. If a
   tribunal replaces a PDF with a scan to take a name out, that name must not
-  stay.
+  stay. The rule catches stubs only. Text that is the first page of a longer
+  decision is as long as a whole decision of one page, and is still taken as
+  the text: in a sample of 60 decisions with 1,000 to 5,000 characters, 20
+  had a PDF more than twice as long.
 - **A retry inside a cache's lifetime is the same request.** GOV.UK keeps each
   answer of the Search API for five minutes. A crawl came back three
   decisions short, the two retries followed 5 and 10 seconds later and were

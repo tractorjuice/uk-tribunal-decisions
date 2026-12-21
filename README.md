@@ -216,6 +216,13 @@ them.
   can be found by address or reference, but a search of the text does not find
   them, and they show no parties, judge or outcome. A decision that loses its
   text, because its PDF was replaced by a scan, loses those fields with it.
+- The text of an England decision is what GOV.UK holds for it, and for some
+  that is only part of the decision, often its first page, with the whole in
+  the PDF. Only text of under 500 characters beside a PDF is treated as
+  missing and read from the PDF. A longer part is not noticed, so a search of
+  the text can miss words that are in the PDF. In a sample of 60 decisions
+  with 1,000 to 5,000 characters of text, 20 had a PDF more than twice as
+  long.
 - A decision withdrawn at its source is removed here at the next refresh. A
   decision the source no longer lists is removed only once the source confirms
   it has gone, so a failed crawl removes nothing. See [PRIVACY.md](PRIVACY.md).

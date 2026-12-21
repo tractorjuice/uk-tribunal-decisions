@@ -110,8 +110,13 @@ A_REFERENCE = re.compile(r"(?:[A-Z]{2,4}/\S|LC-\d{4}-\d)")
 # as the decision's text it kept the PDF from ever being read, and when a
 # refresh brought one for a decision whose PDF had been read, it replaced that
 # text. 17 decisions lost their text that way in one run. The stubs met were
-# 12 to 435 characters long. The shortest decision GOV.UK holds in full beside
-# a PDF is about 800.
+# 12 to 435 characters long.
+#
+# Length says no more than that. A decision of one page is 800 to 1,000
+# characters, and so is the first page of a longer one, which is all GOV.UK
+# holds for some: of 18 texts that long beside a PDF, 8 were the whole
+# decision and 8 its first page. Telling those apart means reading the PDF,
+# which nothing here does for a decision that has text.
 STUB_LENGTH = 500
 
 
