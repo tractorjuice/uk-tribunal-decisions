@@ -1162,6 +1162,11 @@ def main():
 
     for i, decision in enumerate(decisions):
         if not decision.get("full_text"):
+            # With no text, nothing read from text may stay. The enricher
+            # drops a decision's text when its PDF is replaced; if the new
+            # one is a scan, the parties named in the old one must go too.
+            for key in RECOMPUTED_FIELDS:
+                decision.pop(key, None)
             continue
 
         fields = extract_all_fields(decision)

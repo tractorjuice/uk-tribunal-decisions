@@ -214,6 +214,39 @@ class TestPartiesAreRecomputed(unittest.TestCase):
         self.assertNotIn("respondent", columns)
 
 
+class TestFieldsDoNotOutliveTheirText(unittest.TestCase):
+    """A decision with no text was passed over before its fields were cleared,
+    so what had been read from text no longer held stayed on the record. The
+    enricher drops a decision's text when its PDF is replaced. If the new PDF
+    is a scan, the parties named in the old one went on being published."""
+
+    READ_EARLIER = {
+        "applicant": "Mr H Example", "respondent": "Example Freeholds Ltd",
+        "tribunal_members": ["Judge A Example"], "presiding_judge": "Judge A Example",
+        "decision_outcome": "The application is dismissed.", "financial_amounts": [100.0],
+        "hearing_date": "2025-01-01", "legal_acts_cited": ["Housing Act 2004"],
+    }
+
+    def test_a_decision_with_no_text_keeps_nothing_that_was_read_from_text(self):
+        for text in ("", None, "1 Example Road, London E1 1AA"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "decisions.json"
+                held = {"url": "https://example.test/replaced", "full_text": text,
+                        "property_address": "1 Example Road, London E1 1AA",
+                        "case_reference": "LON/00AA/LSC/2025/0004", **self.READ_EARLIER}
+                path.write_text(json.dumps({"metadata": {}, "decisions": [held]}))
+                with mock.patch.object(sys, "argv", ["extract_structured_fields.py", "--input", str(path)]), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    E.main()
+                decision, = json.loads(path.read_text())["decisions"]
+
+                self.assertEqual(sorted(self.READ_EARLIER), sorted(E.RECOMPUTED_FIELDS))
+                self.assertEqual([f for f in E.RECOMPUTED_FIELDS if f in decision], [])
+                # What GOV.UK's index gives is not read from the text, and stays.
+                self.assertEqual(decision["case_reference"], "LON/00AA/LSC/2025/0004")
+                self.assertEqual(decision["property_address"], "1 Example Road, London E1 1AA")
+
+
 class TestDecisionOutcome(unittest.TestCase):
     def test_does_not_duplicate_the_tribunal_prefix(self):
         text = "The tribunal determines that the service charge is payable.  Next."
