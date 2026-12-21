@@ -105,6 +105,37 @@ REPAIRED_FIELDS = {
 A_REFERENCE = re.compile(r"(?:[A-Z]{2,4}/\S|LC-\d{4}-\d)")
 
 
+# For some decisions published as a PDF, GOV.UK holds a line or two where the
+# text should be: the title, a file name, the heading of the first page. Taken
+# as the decision's text it kept the PDF from ever being read, and when a
+# refresh brought one for a decision whose PDF had been read, it replaced that
+# text. 17 decisions lost their text that way in one run. The stubs met were
+# 12 to 435 characters long. The shortest decision GOV.UK holds in full beside
+# a PDF is about 800.
+STUB_LENGTH = 500
+
+
+def is_stub(text: str, pdf_urls: list) -> bool:
+    """Whether what GOV.UK holds as a decision's text only stands in for its PDF.
+
+    With no PDF to read there is nothing better, and the text is kept
+    whatever its length.
+    """
+    return bool(pdf_urls) and len((text or "").strip()) < STUB_LENGTH
+
+
+def lacks_text(decision: dict) -> bool:
+    """Whether a record has still to be given its text.
+
+    True of one that holds a stub an earlier run took as text. Text read from
+    the PDF is the PDF's own, however short.
+    """
+    text = decision.get("full_text")
+    if not text:
+        return True
+    return not decision.get("text_source") and is_stub(text, decision.get("pdf_urls"))
+
+
 def worth_keeping(field: str, held: str) -> bool:
     """Whether a value held may stand against one the index gives."""
     return field != "case_reference" or bool(A_REFERENCE.match(held))
@@ -363,15 +394,18 @@ def process_decision(path: str, session: requests.Session) -> dict:
     details_obj = detail.get("details", {})
     metadata = details_obj.get("metadata", {})
 
-    full_text = metadata.get("hidden_indexable_content", "")
     attachments = extract_attachments(detail)
+    pdf_urls = [a["url"] for a in attachments if a["url"] and is_pdf_attachment(a)]
+    full_text = metadata.get("hidden_indexable_content", "") or ""
+    if is_stub(full_text, pdf_urls):
+        full_text = ""  # left for fetch_pdfs.py to read from the PDF
 
     fields = {
         "_status": "fetched",
         "content_id": detail.get("content_id", ""),
         "full_text": full_text,
         "attachments": attachments,
-        "pdf_urls": [a["url"] for a in attachments if a["url"] and is_pdf_attachment(a)],
+        "pdf_urls": pdf_urls,
     }
 
     application_type = extract_application_type(full_text) if full_text else None
@@ -389,7 +423,8 @@ def apply_refresh(decision: dict, fetched: dict | None) -> str:
 
     - A failed fetch changes nothing and leaves the mark, so it is tried again.
     - Text in the answer replaces the text held.
-    - No text in the answer is normal for a decision published only as a PDF.
+    - No text in the answer is normal for a decision published only as a PDF,
+      and process_decision() gives none where GOV.UK holds only a stub.
       Its text was read from the PDF and is kept while the PDF is the same.
       If the attachments have changed, the text held came from a file that
       has been replaced: it is dropped, and fetch_pdfs.py reads the new one.
@@ -507,14 +542,15 @@ def main():
     decisions = db["decisions"]
     total = len(decisions)
 
-    # What to fetch: every decision with no text, and those GOV.UK has changed
-    # since their text was fetched, up to --max-refresh of them.
+    # What to fetch: every decision with no text or only a stub of it, and
+    # those GOV.UK has changed since their text was fetched, up to
+    # --max-refresh of them.
     queue = []
     to_refresh = held_back = 0
     for idx, decision in enumerate(decisions):
         if not decision.get("gov_uk_path", ""):
             continue
-        if not decision.get("full_text"):
+        if lacks_text(decision):
             queue.append(idx)
         elif decision.get(REFRESH_FLAG):
             if args.max_refresh is None or to_refresh < args.max_refresh:
@@ -523,7 +559,7 @@ def main():
             else:
                 held_back += 1
 
-    already_done = sum(1 for d in decisions if d.get("full_text"))
+    already_done = sum(1 for d in decisions if not lacks_text(d))
     remaining = len(queue)
     print(f"Total decisions: {total:,}")
     print(f"Already enriched: {already_done:,}")
@@ -562,7 +598,7 @@ def main():
             try:
                 fields = future.result()
                 status = fields.pop("_status", "fetched")
-                if decisions[idx].get(REFRESH_FLAG) and decisions[idx].get("full_text"):
+                if decisions[idx].get(REFRESH_FLAG) and not lacks_text(decisions[idx]):
                     # It has text already. An answer replaces it; a failure
                     # must not, and must not mark it as an error either.
                     outcome = apply_refresh(decisions[idx], fields if status == "fetched" else None)
