@@ -74,11 +74,19 @@ python3 scripts/extract_structured_fields.py     # ~45 sec, no network
 
 The scraper writes the index only when its crawl returned every decision
 GOV.UK reports. It crawls again if not, and after three tries it stops and
-leaves the index on disk as it was.
+leaves the index on disk as it was. GOV.UK keeps each answer of its Search API
+for five minutes, so the scraper waits that long before it crawls again: a
+crawl repeated sooner is given the same answers. A run that needs all three
+tries takes about a quarter of an hour.
 
 The enricher fetches the decisions that are new, and fetches again those
 GOV.UK has changed since their text was last read. A decision that has left
 the index is removed only when GOV.UK confirms it has been withdrawn.
+
+For some decisions published as a PDF, GOV.UK holds only a line or two where
+the text should be: the title, a file name, the heading of the first page.
+Where a decision has a PDF, the enricher does not take text of under 500
+characters as the decision, and `fetch_pdfs.py` reads the PDF.
 
 Field extraction must follow enrichment. Enrichment carries previously
 repaired fields forward, but only extraction recomputes them from the text.
@@ -203,6 +211,11 @@ them.
   ago, about nine weeks for all of them, and reads a PDF again when the page
   links a different one. A PDF the Wales tribunal replaces under the same
   address is not noticed.
+- A few England decisions have no text: the PDF is a scan, or the decision
+  was published as a Word document or with no attachment. They are listed and
+  can be found by address or reference, but a search of the text does not find
+  them, and they show no parties, judge or outcome. A decision that loses its
+  text, because its PDF was replaced by a scan, loses those fields with it.
 - A decision withdrawn at its source is removed here at the next refresh. A
   decision the source no longer lists is removed only once the source confirms
   it has gone, so a failed crawl removes nothing. See [PRIVACY.md](PRIVACY.md).

@@ -60,8 +60,9 @@ extractor (3).
    `data/tribunal_decisions.json`. This is the *raw* index: it still contains
    typo'd years and missing region codes, which stage 3 repairs. It is written
    only when the crawl is whole: as many distinct decisions as the API
-   reports, with that number unchanged from start to finish. Otherwise the
-   crawl is repeated, and after three tries the run stops.
+   reports, with every batch reporting that same number. Otherwise the crawl
+   is repeated once GOV.UK's cache has let go of the answers
+   (`CRAWL_RETRY_WAIT`), and after three tries the run stops.
 
 2. **Enricher** (`enrich_tribunal_decisions.py`) — GOV.UK Content API over a
    thread pool, adding `full_text`, attachments and PDF URLs. Workers are pure:
@@ -72,13 +73,15 @@ extractor (3).
    API confirms GOV.UK has withdrawn it, and then it is removed. A record
    whose `updated_at` in the index has moved since its text was fetched is
    marked `_refresh_from_source` and fetched again; the mark stays until a
-   fetch succeeds.
+   fetch succeeds. Where a decision has a PDF, text of under 500 characters
+   at GOV.UK is a stub and is not taken as the decision's text (`is_stub`):
+   the record is left without text for the PDF fetcher.
 
 3. **Field extractor** (`extract_structured_fields.py`) — regex extraction from
    `full_text`, no network, ~45s. Also repairs `decision_date`, `region_code`
    and `case_reference`. Fields in `RECOMPUTED_FIELDS`, the parties among
    them, are cleared before each run so output from an older version cannot
-   survive.
+   survive. A decision with no text keeps none of them.
 
 4. **PDF fetcher** (`fetch_pdfs.py`) — downloads and extracts text for decisions
    with no inline text. PDFs go to gitignored `data/pdfs/`; the manifest records
@@ -149,6 +152,29 @@ These all caused real, published defects.
   again in rotation. When the source has changed, a value the index gives
   wins over the one held; where the index gives none, the one held is kept.
   Taking the index's emptiness lost 24 references in the same trial.
+- **A line of text is not the text.** For some decisions published as a PDF,
+  GOV.UK holds a line or two where the text should be: the title, a file
+  name, the heading of the first page. The enricher took it as the decision's
+  text, so the PDF fetcher, which reads only decisions with no text, never
+  read the PDF. When the refresh above began fetching decisions again, 17
+  whose PDF had been read were given their stub in place of that text, and
+  the extractor then dropped the stub as too short: they had no text at all,
+  and every later run fetched the stub again. A stub beside a PDF is now
+  taken as no text (`is_stub`, `lacks_text`). The extractor also passed over
+  a decision with no text before clearing its fields, so those 17 went on
+  showing parties, and seven an outcome, from text no longer held. If a
+  tribunal replaces a PDF with a scan to take a name out, that name must not
+  stay.
+- **A retry inside a cache's lifetime is the same request.** GOV.UK keeps each
+  answer of the Search API for five minutes. A crawl came back three
+  decisions short, the two retries followed 5 and 10 seconds later and were
+  given the same answers, and the run stopped with nothing written. The
+  total asked for again at the end of each crawl was the question the crawl
+  began with, so that check could not fail either. The wait between crawls
+  now outlasts the cache, each batch's own total is compared with the first,
+  and an incomplete crawl reports how many results were repeats and which
+  batches held them or came back short. What made the first crawl short is
+  still not known.
 - **One Act name nests inside another.** "Leasehold Reform Act" inside
   "Commonhold and Leasehold Reform Act", "Housing Act" inside "Local Government
   and Housing Act". Both leaked, publishing thousands of citations of Acts that
