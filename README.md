@@ -7,6 +7,10 @@ Property Tribunal Wales).
 **[Search the database](https://tractorjuice.github.io/uk-tribunal-decisions/)**
 · **[Browse by category, region or year](https://tractorjuice.github.io/uk-tribunal-decisions/browse/)**
 
+The data is refreshed from the two official sources every Monday. New
+decisions are added, decisions changed at source are fetched again, and
+decisions withdrawn at source are removed.
+
 Every count on the site and in this README is generated from the data by
 `scripts/build_site_data.py`. Don't edit them by hand — they get overwritten,
 and hand-maintained counts are why five different places used to disagree about
@@ -22,10 +26,14 @@ data/
   pdf_manifest.json                Which England PDFs were downloaded
   wales_pdf_manifest.json          Each Wales PDF and the text read from it
 docs/                              The published site (GitHub Pages serves /docs)
-  index.html  css/  js/
+  index.html  404.html  css/  js/
   data/decisions.json              Record index the page loads at startup
   data/search/                     Sharded full-text index, fetched per query
   browse/                          Generated hub pages
+  llms.txt  sitemap.xml  robots.txt
+.github/workflows/
+  refresh-data.yml                 The weekly refresh
+  checks.yml                       Tests and data checks on every pull request and push to main
 scripts/
   scrape_tribunal_decisions.py     1. England metadata from the GOV.UK Search API
   enrich_tribunal_decisions.py     2. England full text from the GOV.UK Content API
@@ -33,6 +41,7 @@ scripts/
   fetch_pdfs.py                    4. PDFs for decisions with no inline text
   scrape_wales_decisions.py        5. Wales decisions and PDFs
   build_site_data.py               6. Everything the site serves
+  full_dataset_store.py            Fetches and stores the enriched England dataset
   verify_data.py                   Validates the published data
   test_extraction.py               Unit tests for the extraction regexes
   test_build_site_data.py          Unit tests for the site builder
@@ -46,17 +55,30 @@ scripts/
 ## Running the pipeline
 
 ```bash
-pip install -r requirements.txt      # Python 3.10+
+pip install -r requirements.txt                  # Python 3.10+
+python3 scripts/full_dataset_store.py pull       # the enriched dataset; needs the GitHub CLI
 ```
+
+The enriched England dataset is not in Git. Fetch it first, or the enricher
+starts from nothing and reads every decision from GOV.UK again, which takes
+about half an hour.
 
 England, in order:
 
 ```bash
-python3 scripts/scrape_tribunal_decisions.py     # ~5 min
-python3 scripts/enrich_tribunal_decisions.py     # ~15 min, resumable
+python3 scripts/scrape_tribunal_decisions.py     # ~1 min
+python3 scripts/enrich_tribunal_decisions.py     # about a minute most weeks, resumable
 python3 scripts/fetch_pdfs.py                    # a few PDFs; skips known scans
 python3 scripts/extract_structured_fields.py     # ~45 sec, no network
 ```
+
+The scraper writes the index only when its crawl returned every decision
+GOV.UK reports. It crawls again if not, and after three tries it stops and
+leaves the index on disk as it was.
+
+The enricher fetches the decisions that are new, and fetches again those
+GOV.UK has changed since their text was last read. A decision that has left
+the index is removed only when GOV.UK confirms it has been withdrawn.
 
 Field extraction must follow enrichment. Enrichment carries previously
 repaired fields forward, but only extraction recomputes them from the text.
@@ -70,7 +92,7 @@ downloads every PDF, which is several GB.
 Wales:
 
 ```bash
-python3 scripts/scrape_wales_decisions.py                 # ~30-45 min
+python3 scripts/scrape_wales_decisions.py                 # ~2 min; 30-45 min from nothing
 python3 scripts/scrape_wales_decisions.py --sample 5      # safe smoke test
 ```
 
@@ -91,7 +113,35 @@ python3 scripts/build_site_data.py
 python3 scripts/verify_data.py       # blocks obviously broken output
 ```
 
-This all runs automatically every Monday — see `.github/workflows/refresh-data.yml`.
+Every pipeline script lists its options with `--help`.
+
+### The weekly refresh
+
+`.github/workflows/refresh-data.yml` runs all of the above every Monday at
+04:15 UTC. It stores the enriched dataset on its release, commits the rest to
+`main`, and GitHub Pages publishes the result. The data checks run before
+anything is stored or committed, so a run that fails leaves the site as it
+was. To run it at another time:
+
+```bash
+gh workflow run refresh-data.yml
+```
+
+### Checks
+
+```bash
+python3 scripts/test_extraction.py
+python3 scripts/test_build_site_data.py
+python3 scripts/test_scrape_wales_decisions.py    # the OCR tests need Tesseract
+python3 scripts/test_enrich_tribunal_decisions.py
+python3 scripts/test_full_dataset_store.py
+python3 scripts/test_fetch_pdfs.py
+python3 scripts/test_scrape_tribunal_decisions.py
+python3 scripts/verify_data.py                    # --strict also fails on warnings
+```
+
+`.github/workflows/checks.yml` runs them on every pull request and on every
+push to `main`.
 
 ## How the search works
 
@@ -151,7 +201,8 @@ them.
   is fetched again when that moves. The Wales site gives no such time, so each
   refresh reads again the detail pages of the 100 decisions checked longest
   ago, about nine weeks for all of them, and reads a PDF again when the page
-  links a different one.
+  links a different one. A PDF the Wales tribunal replaces under the same
+  address is not noticed.
 - A decision withdrawn at its source is removed here at the next refresh. A
   decision the source no longer lists is removed only once the source confirms
   it has gone, so a failed crawl removes nothing. See [PRIVACY.md](PRIVACY.md).
@@ -187,7 +238,7 @@ _Generated by `scripts/build_site_data.py` on 2026-12-21._
 - GOV.UK Content API — `https://www.gov.uk/api/content/{path}`
 - Wales Tribunal — `https://residentialpropertytribunal.gov.wales/decisions/{type_id}/{year_range}`
 
-Both are public and need no authentication.
+All three are public and need no authentication.
 
 ## Licence and privacy
 
