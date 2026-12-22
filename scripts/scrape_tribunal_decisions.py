@@ -7,7 +7,7 @@ reuse across projects. The GOV.UK search API provides structured data including
 case references, categories, decision dates, and links to full decisions.
 
 The index is written only if the crawl is complete: as many distinct decisions
-as the API reports, with that number the same before and after. A decision
+as the API reports, with every batch reporting that same number. A decision
 missing from the index is what the enricher asks GOV.UK about as possibly
 withdrawn, so a short index must not pass for a whole one.
 
@@ -101,6 +101,13 @@ RETRY_DELAY = 5  # seconds
 # is read twice or not at all. That shows up in the counts, and the answer is
 # to crawl again.
 CRAWL_ATTEMPTS = 3
+# GOV.UK's cache keeps each answer of the Search API for five minutes
+# ("cache-control: max-age=300") and gives it again to anyone who asks the same
+# question. A crawl repeated sooner is given the first crawl's answers: three
+# crawls inside three minutes all came back the same three decisions short,
+# and the run stopped. The wait between crawls has to outlast the cache.
+CACHE_SECONDS = 300
+CRAWL_RETRY_WAIT = CACHE_SECONDS + 15
 # GOV.UK withdraws a decision or two in a busy month, and publishes far more.
 # An index this much smaller than the one on disk is a fault, not a clear-out.
 MAX_INDEX_SHRINK = 50
@@ -247,12 +254,18 @@ def process_result(result: dict) -> dict:
     }
 
 
+def _places(starts: list) -> str:
+    """Up to ten places in the index, as "start=0, start=500"."""
+    shown = ", ".join(f"start={start}" for start in starts[:10])
+    return shown + (f" and {len(starts) - 10} more" if len(starts) > 10 else "")
+
+
 def crawl_index(batch_size: int, session: requests.Session) -> list:
     """One pass over the index. Raises IncompleteCrawl unless it is whole.
 
-    Whole means as many distinct decisions as the API reports, with that
-    number the same at the end as at the start. The crawl used to stop quietly
-    at an empty batch and hand back whatever it had.
+    Whole means as many distinct decisions as the API reports, with every
+    batch reporting that same number. The crawl used to stop quietly at an
+    empty batch and hand back whatever it had.
     """
     print("Fetching total count...")
     total = fetch_batch(0, 1, session).get("total", 0)
@@ -262,6 +275,11 @@ def crawl_index(batch_size: int, session: requests.Session) -> list:
 
     by_url = {}
     start = 0
+    # Kept for the report of a crawl that is not whole. Numbers and places in
+    # the index only: the run log is public.
+    returned = 0
+    repeated_at = []  # batches holding a decision an earlier result had given
+    short_at = []     # batches with fewer results than were asked for
 
     while start < total:
         batch_num = (start // batch_size) + 1
@@ -274,11 +292,27 @@ def crawl_index(batch_size: int, session: requests.Session) -> list:
         data = fetch_batch(start, batch_size, session)
         results = data.get("results", [])
 
+        # Each batch says how many decisions the index held when it was
+        # answered. The total used to be asked for again after the last batch
+        # instead. That is the question the crawl opens with, GOV.UK's cache
+        # gave the same answer back, and the two could not differ.
+        total_now = data.get("total", 0)
+        if total_now != total:
+            raise IncompleteCrawl(
+                f"the index went from {total:,} to {total_now:,} decisions during "
+                f"the crawl, seen at start={start:,}"
+            )
+
         if not results:
             raise IncompleteCrawl(f"no results at start={start:,} of {total:,}")
 
+        returned += len(results)
+        if len(results) < min(batch_size, total - start):
+            short_at.append(start)
         for result in results:
             decision = process_result(result)
+            if decision["url"] in by_url and start not in repeated_at:
+                repeated_at.append(start)
             by_url.setdefault(decision["url"], decision)
 
         start += batch_size
@@ -287,15 +321,15 @@ def crawl_index(batch_size: int, session: requests.Session) -> list:
         if start < total:
             time.sleep(1)
 
-    total_after = fetch_batch(0, 1, session).get("total", 0)
-    if total_after != total:
-        raise IncompleteCrawl(
-            f"the index went from {total:,} to {total_after:,} decisions during the crawl"
-        )
     if len(by_url) != total:
-        raise IncompleteCrawl(
-            f"{len(by_url):,} distinct decisions returned, {total:,} reported"
-        )
+        said = (f"{len(by_url):,} distinct decisions returned, {total:,} reported: "
+                f"{returned:,} results in all, {returned - len(by_url):,} a repeat "
+                "of one already returned")
+        if repeated_at:
+            said += f" (in the batches at {_places(repeated_at)})"
+        if short_at:
+            said += f"; batches short of results: {_places(short_at)}"
+        raise IncompleteCrawl(said)
     return list(by_url.values())
 
 
@@ -323,7 +357,9 @@ def scrape_all_decisions(batch_size: int = DEFAULT_BATCH_SIZE) -> dict:
                     f"No complete crawl of the index in {CRAWL_ATTEMPTS} attempts "
                     f"({problem}). Nothing was written."
                 )
-            time.sleep(RETRY_DELAY * attempt)
+            print(f"  Waiting {CRAWL_RETRY_WAIT} seconds, until GOV.UK's cache "
+                  "has let go of those answers...")
+            time.sleep(CRAWL_RETRY_WAIT)
 
     return {
         "metadata": {

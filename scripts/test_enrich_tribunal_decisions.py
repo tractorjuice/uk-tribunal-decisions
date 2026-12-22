@@ -37,6 +37,35 @@ def database(*decisions):
     return {"metadata": {}, "decisions": list(decisions)}
 
 
+PDF = "https://assets.publishing.service.gov.uk/media/aaaaaaaaaaaaaaaaaaaaaaaa/Decision.pdf"
+# What GOV.UK holds as the text of some decisions published as a PDF.
+TITLE_LINE = "1 Example Road, London E1 1AA: LON/00AA/LSC/2020/0001"
+FIRST_PAGE_HEADING = (
+    "Case reference\t:\tLON/00AA/LSC/2020/0001\n\n"
+    "Property\t:\t1 Example Road, London E1 1AA\n\n"
+    "Applicant\t:\tExample Freehold Limited\n\n"
+    "Representative\t:\tExample and Company, solicitors\n\n"
+    "Respondent\t:\tThe leaseholders of 1 Example Road\n\n"
+    "Type of application\t:\tLiability to pay service charges\n\n"
+    "Tribunal members\t:\tJudge A Example, Mr B Example FRICS\n\n"
+    "Date of decision\t:\t1 January 2020\n\nDECISION"
+)
+A_DECISION = "The Tribunal determines that the service charge is payable in full. " * 20
+
+
+def document(text="", pdfs=()):
+    """What the Content API returns for a decision."""
+    return {
+        "document_type": enrich.DECISION_DOCUMENT_TYPE,
+        "content_id": "x",
+        "details": {
+            "metadata": {"hidden_indexable_content": text},
+            "attachments": [{"title": "Decision", "url": url,
+                             "content_type": "application/pdf"} for url in pdfs],
+        },
+    }
+
+
 class Response:
     def __init__(self, status_code, document=None, text=None):
         self.status_code = status_code
@@ -48,6 +77,10 @@ class Response:
         if self._document is None:
             raise json.JSONDecodeError("not json", self.text, 0)
         return self._document
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise enrich.requests.HTTPError(f"HTTP {self.status_code}")
 
 
 class Session:
@@ -203,7 +236,11 @@ class TestDropWithdrawn(unittest.TestCase):
 class EnrichmentRun:
     """Runs main() with the network replaced."""
 
-    def run_main(self, index, enriched, statuses=None, fetched=None, args=()):
+    def run_main(self, index, enriched, statuses=None, fetched=None, args=(),
+                 documents=None):
+        """`fetched` is what every fetch returns, already read. `documents`
+        gives the Content API's answer for each address instead, and the
+        enricher reads it for itself."""
         statuses = statuses or {}
         with tempfile.TemporaryDirectory() as tmp:
             index_path = os.path.join(tmp, "index.json")
@@ -215,11 +252,17 @@ class EnrichmentRun:
             argv = ["enrich", "--input", index_path, "--output", output_path, *args]
             fetched = fetched or {"_status": "fetched", "full_text": "The appeal is allowed.",
                                   "attachments": [], "pdf_urls": [], "content_id": "x"}
-            self.fetches = mock.Mock(side_effect=lambda path, session: dict(fetched))
+            if documents is None:
+                self.fetches = mock.Mock(side_effect=lambda path, session: dict(fetched))
+                network = mock.patch.object(enrich, "process_decision", self.fetches)
+            else:
+                self.fetches = mock.Mock(side_effect=lambda path, session: documents[path])
+                network = mock.patch.object(enrich, "fetch_decision_detail", self.fetches)
             with mock.patch.object(sys, "argv", argv), \
                  mock.patch.object(enrich, "source_status",
                                    side_effect=lambda path, session: statuses[path]), \
-                 mock.patch.object(enrich, "process_decision", self.fetches), \
+                 mock.patch.object(enrich, "REQUEST_DELAY", 0), \
+                 network, \
                  contextlib.redirect_stdout(io.StringIO()):
                 code = enrich.main()
             with open(output_path, encoding="utf-8") as f:
@@ -476,6 +519,78 @@ class TestRefreshRun(EnrichmentRun, unittest.TestCase):
                                  fetched=self.NEWER, args=["--max-refresh", "0"])
         fetched_paths = [call.args[0] for call in self.fetches.call_args_list]
         self.assertEqual(fetched_paths, [OTHER])
+
+
+class TestAStubIsNotTheText(unittest.TestCase):
+    """For some decisions published as a PDF, GOV.UK holds a line or two where
+    the text should be: the title, a file name, the heading of the first page.
+    It was taken as the decision's text, so the PDF was never read."""
+
+    def read(self, text, pdfs=()):
+        with mock.patch.object(enrich.time, "sleep"):
+            return enrich.process_decision(LISTED, Session(Response(200, document(text, pdfs))))
+
+    def test_a_line_held_beside_a_pdf_is_not_taken_as_the_text(self):
+        fields = self.read(TITLE_LINE, [PDF])
+        self.assertEqual(fields["full_text"], "")
+        self.assertEqual(fields["pdf_urls"], [PDF])
+
+    def test_nor_is_the_heading_of_the_first_page(self):
+        fields = self.read(FIRST_PAGE_HEADING, [PDF])
+        self.assertEqual(fields["full_text"], "")
+        self.assertNotIn("application_type", fields)
+
+    def test_a_decision_given_in_full_is_taken_though_it_has_a_pdf(self):
+        self.assertEqual(self.read(A_DECISION, [PDF])["full_text"], A_DECISION)
+
+    def test_a_short_text_is_kept_where_there_is_no_pdf_to_read(self):
+        self.assertEqual(self.read(FIRST_PAGE_HEADING)["full_text"], FIRST_PAGE_HEADING)
+
+
+class TestStubRun(EnrichmentRun, unittest.TestCase):
+    """The whole run, for decisions GOV.UK holds only a stub of."""
+
+    FROM_THE_PDF = "The Tribunal, having read the PDF, determines as follows. " * 30
+
+    def test_text_read_from_the_pdf_survives_a_refresh_that_brings_a_stub(self):
+        # 17 decisions lost their text this way on 15 December 2026. The stub
+        # replaced the text of the PDF, the PDF fetcher passed over a decision
+        # that had text, and the extractor dropped the stub as too short.
+        held = record(LISTED, updated_at=MONDAY, full_text=self.FROM_THE_PDF,
+                      text_source="pdf", pdf_urls=[PDF])
+        _, saved = self.run_main(database(listed(LISTED, FRIDAY)), database(held),
+                                 documents={LISTED: document(TITLE_LINE, [PDF])})
+        decision, = saved["decisions"]
+        self.assertEqual(decision["full_text"], self.FROM_THE_PDF)
+        self.assertEqual(decision["text_source"], "pdf")
+        self.assertNotIn(enrich.REFRESH_FLAG, decision)
+
+    def test_a_new_decision_with_a_stub_is_left_for_its_pdf_to_be_read(self):
+        # fetch_pdfs.py reads the PDF of any decision that has one and no text.
+        _, saved = self.run_main(database(listed(LISTED, FRIDAY)), database(),
+                                 documents={LISTED: document(TITLE_LINE, [PDF])})
+        decision, = saved["decisions"]
+        self.assertFalse(decision["full_text"])
+        self.assertEqual(decision["pdf_urls"], [PDF])
+
+    def test_a_stub_an_earlier_run_took_as_text_is_fetched_again(self):
+        # Nothing about the decision has changed at GOV.UK, so nothing else
+        # would fetch it, and it would keep the stub for good.
+        held = record(LISTED, updated_at=MONDAY, full_text=FIRST_PAGE_HEADING, pdf_urls=[PDF])
+        _, saved = self.run_main(database(listed(LISTED, MONDAY)), database(held),
+                                 documents={LISTED: document(FIRST_PAGE_HEADING, [PDF])})
+        decision, = saved["decisions"]
+        self.assertFalse(decision["full_text"])
+
+    def test_a_short_text_read_from_the_pdf_is_no_stub(self):
+        # A notice of a few lines, read from its PDF. Fetching it again would
+        # find nothing at GOV.UK and throw away what the PDF gave.
+        held = record(LISTED, updated_at=MONDAY, full_text="The application is withdrawn. " * 5,
+                      text_source="pdf", pdf_urls=[PDF])
+        _, saved = self.run_main(database(listed(LISTED, MONDAY)), database(held),
+                                 documents={LISTED: document("", [PDF])})
+        self.fetches.assert_not_called()
+        self.assertEqual(saved["decisions"][0]["full_text"], held["full_text"])
 
 
 if __name__ == "__main__":

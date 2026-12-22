@@ -48,25 +48,50 @@ class SearchApi:
 
     def __call__(self, start, count, session):
         self.requests.append((start, count))
-        if start == 0 and count == 1 and len(self.requests) > 1 and self.after_crawl:
-            self.after_crawl = False  # the check at the end of a crawl
-        elif start == 0 and count == 1:
+        if start == 0 and count == 1:  # the question every crawl opens with
             self.crawl = min(self.crawl + 1, len(self.crawls) - 1)
-            self.after_crawl = True
         index = self.crawls[max(self.crawl, 0)]
         if callable(index):
             return index(start, count)
         total = self.totals.pop(0) if self.totals else len(index)
         return {"total": total, "results": index[start:start + count]}
 
-    after_crawl = False
+
+class Cache:
+    """GOV.UK's cache in front of the Search API. An answer is kept for five
+    minutes and given again to whoever asks the same question. Time passes
+    only while the scraper sleeps."""
+
+    def __init__(self, api, keep=300):
+        self.api = api
+        self.keep = keep
+        self.now = 0
+        self.held = {}
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def __call__(self, start, count, session):
+        at, answer = self.held.get((start, count), (None, None))
+        if at is None or self.now - at >= self.keep:
+            at, answer = self.now, self.api(start, count, session)
+            self.held[(start, count)] = (at, answer)
+        return answer
 
 
 def crawl(api, batch_size=2):
     with mock.patch.object(scraper, "fetch_batch", api), \
-         mock.patch.object(scraper.time, "sleep"), \
+         mock.patch.object(scraper.time, "sleep", getattr(api, "sleep", mock.Mock())), \
          contextlib.redirect_stdout(io.StringIO()):
         return scraper.scrape_all_decisions(batch_size=batch_size)
+
+
+def crawl_once(api, batch_size=2):
+    """One pass over the index, as crawl_index() makes it."""
+    with mock.patch.object(scraper, "fetch_batch", api), \
+         mock.patch.object(scraper.time, "sleep", getattr(api, "sleep", mock.Mock())), \
+         contextlib.redirect_stdout(io.StringIO()):
+        return scraper.crawl_index(batch_size, session=None)
 
 
 class TestCrawl(unittest.TestCase):
@@ -107,9 +132,9 @@ class TestCrawl(unittest.TestCase):
                          sorted(scraper.BASE_URL + result(n)["link"] for n in range(4)))
 
     def test_an_index_that_changed_during_the_crawl_is_crawled_again(self):
-        # Four decisions when the crawl started, five when it finished.
+        # Four decisions when the crawl started, five by its second batch.
         grown = [result(n) for n in range(5)]
-        api = SearchApi(grown[:4], grown, totals=[4, 4, 4, 5])
+        api = SearchApi(grown[:4], grown, totals=[4, 4, 5])
         db = crawl(api)
         self.assertEqual(len(db["decisions"]), 5)
 
@@ -117,8 +142,72 @@ class TestCrawl(unittest.TestCase):
         api = SearchApi([result(0), result(0)])
         with self.assertRaises(SystemExit):
             crawl(api)
-        crawls_started = sum(1 for r in api.requests if r == (0, 1)) / 2
-        self.assertLessEqual(crawls_started, scraper.CRAWL_ATTEMPTS)
+        crawls_started = sum(1 for r in api.requests if r == (0, 1))
+        self.assertEqual(crawls_started, scraper.CRAWL_ATTEMPTS)
+
+
+class TestBehindTheCache(unittest.TestCase):
+    """GOV.UK keeps each answer of the Search API for five minutes and gives
+    it again to anyone who asks the same question. On 17 December 2026 a crawl
+    came back three decisions short. The two crawls that followed within
+    seconds were given the same answers, and the run stopped."""
+
+    def test_a_total_that_moves_between_batches_is_noticed(self):
+        # The total used to be asked for again when the crawl ended. That is
+        # the question the crawl began with, so the cache gave the first
+        # answer back and the two could not differ.
+        every = [result(n) for n in range(5)]
+        asked = []
+
+        def growing(start, count, session):
+            asked.append(start)
+            index = every if len(asked) > 2 else every[:4]  # a fifth is published
+            return {"total": len(index), "results": index[start:start + count]}
+
+        with self.assertRaises(scraper.IncompleteCrawl):
+            crawl_once(Cache(growing))
+
+    def test_a_crawl_is_repeated_only_once_the_cache_has_let_go(self):
+        # One decision came back twice and another not at all. The index has
+        # settled by the time anyone asks again, but an answer the cache still
+        # holds is the first crawl's answer.
+        shifted = [result(0), result(1), result(1), result(3)]
+        settled = [result(n) for n in range(4)]
+        try:
+            db = crawl(Cache(SearchApi(shifted, settled)))
+        except SystemExit as stopped:
+            self.fail(f"the run stopped: {stopped}")
+        self.assertEqual(len(db["decisions"]), 4)
+
+
+class TestWhatAnIncompleteCrawlReports(unittest.TestCase):
+    """All that was recorded of the crawl of 17 December was "19,506 distinct
+    decisions returned, 19,509 reported", which does not say whether three
+    came back twice or three never came. The run log is public, so the report
+    gives numbers and places in the index, never a decision."""
+
+    def reported(self, api):
+        with self.assertRaises(scraper.IncompleteCrawl) as stopped:
+            crawl_once(api)
+        said = str(stopped.exception)
+        self.assertNotIn("xample", said)
+        return said
+
+    def test_it_says_how_many_results_were_repeats_and_in_which_batch(self):
+        shifted = [result(0), result(1), result(1), result(3), result(4)]
+        said = self.reported(SearchApi(shifted))
+        self.assertIn("4 distinct decisions returned, 5 reported", said)
+        self.assertIn("5 results in all, 1 a repeat", said)
+        self.assertIn("start=2", said)
+
+    def test_it_says_which_batch_came_back_short(self):
+        def one_missing(start, count):
+            every = [result(n) for n in range(5)]
+            return {"total": 6, "results": every[start:start + count]}
+
+        said = self.reported(SearchApi(one_missing))
+        self.assertIn("5 results in all, 0 a repeat", said)
+        self.assertIn("short of results: start=4", said)
 
 
 class TestIndexEntry(unittest.TestCase):
